@@ -25,6 +25,8 @@ CONFIG = ScoringConfig(
     batch_timeout_ms=200,
     max_retry=3,
     consumer_name="pod-1",
+    source_config_ttl_s=60,
+    admin_api_url="http://admin:8080",
     total_active_sources_default=4,
     event_type_score=[],
 )

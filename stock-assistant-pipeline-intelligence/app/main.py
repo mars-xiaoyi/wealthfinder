@@ -8,6 +8,7 @@ from app.aggregation.aggregation_consumer import AggregationConsumer
 from app.aggregation.aggregation_service import create_aggregation_service
 from app.aggregation.event_aggregation_store import create_event_aggregation_store
 from app.api.main import create_app
+from app.clients.admin_client import create_admin_client
 from app.clients.news_client import create_news_client
 from app.common.hk_stock_list import refresh_hk_stock_list
 from app.common.http_client import create_http_client
@@ -51,6 +52,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         llm_adapter = create_llm_adapter(config.llm)
         resources.push_async_callback(llm_adapter.close)
         create_news_client(http_client, config.entity_analysis.sadi_api_url)
+        create_admin_client(http_client, config.scoring.admin_api_url)
         create_entity_event_repository()
         create_event_repository()
         create_event_score_repository()

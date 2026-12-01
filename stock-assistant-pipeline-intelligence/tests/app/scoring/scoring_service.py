@@ -4,6 +4,8 @@ from uuid import UUID
 
 import pytest
 
+from app.clients import admin_client as admin_client_module
+from app.clients.admin_client import AdminClient
 from app.common.error_categories import ErrorCategory
 from app.common.errors import ServiceUnavailableError
 from app.common.stock import Stock
@@ -27,7 +29,9 @@ from app.persistent import event_score_repository as event_score_repository_modu
 from app.persistent.entity_event_repository import EntityEventRepository
 from app.persistent.event_repository import EventRepository
 from app.persistent.event_score_repository import EventScoreRepository
+from app.redis import state_client as state_client_module
 from app.redis import stream_client as stream_client_module
+from app.redis.state_client import RedisStateClient
 from app.redis.stream_client import RedisStreamClient
 from app.scoring import scoring_service as scoring_service_module
 from app.scoring.scoring_service import ScoringService
@@ -37,6 +41,8 @@ CONFIG = ScoringConfig(
     batch_timeout_ms=200,
     max_retry=3,
     consumer_name="pod-1",
+    source_config_ttl_s=60,
+    admin_api_url="http://admin:8080",
     total_active_sources_default=4,
     event_type_score=[
         EventTypeScore(EventTypeEnum.EARNINGS, 9.0),
@@ -149,6 +155,22 @@ def redis_stream(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def redis_state(monkeypatch):
+    """A state Redis caching Admin's source configuration: HKEX 8 and MINGPAO 7, of 5 active
+    sources, unlike the tier defaults and the configured source count."""
+    client = AsyncMock(spec=RedisStateClient)
+    client.hmget.return_value = {"HKEX": "8.0", "MINGPAO": "7.0"}
+    client.hlen.return_value = 5
+    monkeypatch.setattr(state_client_module, "_redis_state_client", client)
+    return client
+
+
+@pytest.fixture(autouse=True)
+def admin_client(monkeypatch):
+    monkeypatch.setattr(admin_client_module, "_admin_client", AsyncMock(spec=AdminClient))
+
+
+@pytest.fixture(autouse=True)
 def adapter(monkeypatch):
     """An LLM adapter answering with SUMMARY, unless a test says otherwise."""
     llm_adapter = AsyncMock(spec=LLMAdapter)
@@ -185,10 +207,11 @@ async def score_event_success(
     scored_aggregation_updated_at,
 ):
     """
-    HKEX (weight 9) at 0.8 and MINGPAO (weight 6) at 0.4: strength 9.6 / 15 = 0.64, authority 9,
-    heat 2 of 4 sources, so base 9 * 0.30 + 9 * 0.25 + 6.4 * 0.15 + 5 * 0.10 = 6.41. Without an
-    LLM impact, direction is the sign of the weighted sentiment, +1 when it is 0, and the final
-    score is 6.41 * 0.67. An Event scored at an earlier version is scored the same way.
+    HKEX (weight 8) at 0.8 and MINGPAO (weight 7) at 0.4: strength 9.2 / 15 = 0.61333,
+    authority 8, heat 2 of 5 sources, so base 9 * 0.30 + 8 * 0.25 + 6.1333 * 0.15 + 4 * 0.10 =
+    6.02. Without an LLM impact, direction is the sign of the weighted sentiment, +1 when it is
+    0, and the final score is 6.02 * 0.67. An Event scored at an earlier version is scored the
+    same way.
     """
     event_score_repository.fetch_scored_aggregation_updated_at.return_value = (
         scored_aggregation_updated_at
@@ -212,8 +235,8 @@ async def score_event_success(
     assert score == EventScore(
         score_id=score.score_id,
         event_id=EVENT_ID,
-        abs_final_score=pytest.approx(4.2947),
-        base_rule_score=pytest.approx(6.41),
+        abs_final_score=pytest.approx(4.0334),
+        base_rule_score=pytest.approx(6.02),
         stock_impact_score=0.0,
         direction=direction,
         llm_fallback=True,
@@ -221,9 +244,9 @@ async def score_event_success(
             version="v1.0.0",
             output=RuleScore(
                 event_type_score=9.0,
-                source_authority_score=9.0,
-                sentiment_strength_score=pytest.approx(6.4),
-                source_heat_score=5.0,
+                source_authority_score=8.0,
+                sentiment_strength_score=pytest.approx(6.133333),
+                source_heat_score=4.0,
             ),
         ),
         llm_score_detail=VersionedMetadata(
