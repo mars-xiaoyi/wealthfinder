@@ -237,6 +237,23 @@ async def fetch_event_not_found(db):
     assert await EventRepository(db).fetch_event(EVENT_ID) is None
 
 
+async def fetch_aggregation_updated_at_success(db):
+    db.fetch_one.return_value = {"aggregation_updated_at": AGGREGATION_UPDATED_AT}
+
+    assert await EventRepository(db).fetch_aggregation_updated_at(EVENT_ID) == (
+        AGGREGATION_UPDATED_AT
+    )
+    db.fetch_one.assert_awaited_once_with(
+        repository_module._SELECT_AGGREGATION_UPDATED_AT_SQL, EVENT_ID
+    )
+
+
+async def fetch_aggregation_updated_at_not_found(db):
+    db.fetch_one.return_value = None
+
+    assert await EventRepository(db).fetch_aggregation_updated_at(EVENT_ID) is None
+
+
 async def fetch_unpublished_events_success(db):
     db.fetch_all.return_value = [_row(), _row(OTHER_EVENT_ID)]
 

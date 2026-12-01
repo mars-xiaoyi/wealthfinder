@@ -159,6 +159,36 @@ class ScoringProbe:
         finally:
             await conn.close()
 
+    @contextlib.asynccontextmanager
+    async def lock_event_scores(self, mode: str) -> AsyncIterator[None]:
+        """Hold LOCK TABLE event_scores IN <mode> MODE on a separate connection until the
+        block exits."""
+        conn = await asyncpg.connect(self._database_url)
+        try:
+            async with conn.transaction():
+                await conn.execute(f"LOCK TABLE event_scores IN {mode} MODE")
+                yield
+        finally:
+            await conn.close()
+
+    async def waiting_on_lock(self, query_prefix: str) -> bool:
+        """Whether another session's statement starting with query_prefix is waiting on a
+        lock."""
+        conn = await asyncpg.connect(self._database_url)
+        try:
+            return bool(
+                await conn.fetchval(
+                    """
+                    SELECT count(*) FROM pg_stat_activity
+                    WHERE wait_event_type = 'Lock' AND ltrim(query, E' \n') LIKE $1 || '%'
+                      AND pid <> pg_backend_pid()
+                    """,
+                    query_prefix,
+                )
+            )
+        finally:
+            await conn.close()
+
     async def brief_summary(self, event_id: uuid.UUID) -> dict[str, Any] | None:
         """The Event's stored brief_summary, or None if it has none."""
         conn = await asyncpg.connect(self._database_url)
@@ -461,6 +491,71 @@ async def start_rescore_keeps_one_row(start_scoring, probe):
     assert second["scored_aggregation_updated_at"] == t1
     assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}] * 2
     assert await probe.pending() == {}
+
+
+async def start_duplicate_message_republished(start_scoring, probe, fake_llm):
+    """A second message for a version already scored announces it again without summarizing
+    or writing anything."""
+    event_id = await probe.seed(E1_CONSTITUENTS)
+
+    async with start_scoring():
+        await _wait_for(probe.group_created, 5)
+        await probe.add(event_id)
+        first = await _wait_scored(probe, event_id, 1)
+        await probe.add(event_id)
+        second = await _wait_scored(probe, event_id, 2)
+
+    assert dict(second) == dict(first)
+    assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}] * 2
+    assert fake_llm.calls == {"BriefSummary": 1}
+    assert await probe.pending() == {}
+
+
+async def start_reaggregated_before_write_not_scored(start_scoring, probe):
+    """An Event re-aggregated while it is being scored, before its score is written, gets no
+    score and is not announced; the message is ACKed."""
+    event_id = await probe.seed(E1_CONSTITUENTS)
+
+    async with start_scoring():
+        await _wait_for(probe.group_created, 5)
+        # Holds the scorer at its read of event_scores, before its summary and score.
+        async with probe.lock_event_scores("ACCESS EXCLUSIVE"):
+            await probe.add(event_id)
+            await _wait_for(
+                functools.partial(probe.waiting_on_lock, "SELECT scored_aggregation_updated_at"),
+                10,
+            )
+            await probe.reaggregate(event_id, T0 + timedelta(minutes=9))
+        await _wait_acked(probe, 1)
+
+    assert await probe.scores(event_id) == []
+    assert await probe.scored() == []
+
+
+async def start_reaggregated_at_write_not_scored(start_scoring, probe):
+    """An Event re-aggregated while its score is being written keeps its earlier score, and
+    the new one is not announced; the message is ACKed."""
+    event_id = await probe.seed(E1_CONSTITUENTS)
+    t1 = T0 + timedelta(minutes=1)
+
+    async with start_scoring():
+        await _wait_for(probe.group_created, 5)
+        await probe.add(event_id)
+        first = await _wait_scored(probe, event_id, 1)
+        await probe.reaggregate(event_id, t1)
+        # Reads pass and writes wait, so the scorer is held at its score write.
+        async with probe.lock_event_scores("EXCLUSIVE"):
+            await probe.add(event_id)
+            await _wait_for(
+                functools.partial(probe.waiting_on_lock, "INSERT INTO event_scores"), 10
+            )
+            await probe.reaggregate(event_id, T0 + timedelta(minutes=2))
+        await _wait_acked(probe, 2)
+
+    [row] = await probe.scores(event_id)
+    assert dict(row) == dict(first)
+    assert row["scored_aggregation_updated_at"] == T0
+    assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
 
 
 CLAIM_TIMEOUT_S = 1

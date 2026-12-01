@@ -68,8 +68,9 @@ class ScoringService:
     async def score_event(self, event_id: UUID) -> None:
         """
         Summarize and score the stored Event with this id, and announce its new score. An
-        Event no longer stored is skipped, and so is one re-aggregated since it was read.
-        Raises an error if the brief summary fails to generate.
+        Event no longer stored is skipped, and so is one re-aggregated since it was read. A
+        version already scored is announced again without being scored.
+        Error raised when the brief summary fails to generate.
         """
         event = await self._event_repo.fetch_event(event_id)
         if event is None:
@@ -78,6 +79,10 @@ class ScoringService:
         # Set on every persisted Event.
         assert event.aggregation_updated_at is not None and event.source_list is not None
         expected = event.aggregation_updated_at
+        if await self._event_score_repo.fetch_scored_aggregation_updated_at(event_id) == expected:
+            await self._publish_event_scored(event_id)
+            logger.info("scoring_already_scored", event_id=str(event_id))
+            return
         constituent_entity_events = await self._entity_event_repo.fetch_entity_events_for_event(
             event_id
         )
@@ -111,6 +116,8 @@ class ScoringService:
         )
         logger.info("brief_summary_completed", **brief_log)
 
+        if await self._is_stale(event_id, expected):
+            return
         llm_score_detail = _LLM_SCORE_PLACEHOLDER
         scored_at = datetime.now(UTC)
         fused = _score_fusion(rule_score_detail.output, llm_score_detail.output, sentiment_agg)
@@ -132,6 +139,15 @@ class ScoringService:
         )
         if await self._event_score_repo.persist_score_if_not_stale(score, expected) is None:
             return
+        await self._publish_event_scored(event_id)
+
+    async def _is_stale(self, event_id: UUID, expected_aggregation_updated_at: datetime) -> bool:
+        """Return whether the Event is gone or re-aggregated since the expected version."""
+        current = await self._event_repo.fetch_aggregation_updated_at(event_id)
+        return current is None or current != expected_aggregation_updated_at
+
+    async def _publish_event_scored(self, event_id: UUID) -> None:
+        """Announce that the Event's current score is stored."""
         await self._redis_stream.publish(
             EventScoredStream.NAME,
             {"event_id": str(event_id), "v": EventScoredStream.VERSION},

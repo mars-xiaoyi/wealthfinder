@@ -110,9 +110,11 @@ def reset_singleton(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def event_repository(monkeypatch):
-    """An EventRepository holding the Event, unless a test says otherwise."""
+    """An EventRepository holding the Event, never re-aggregated, unless a test says
+    otherwise."""
     repo = AsyncMock(spec=EventRepository)
     repo.fetch_event.return_value = _event()
+    repo.fetch_aggregation_updated_at.return_value = AGGREGATION_UPDATED_AT
     monkeypatch.setattr(event_repository_module, "_event_repository", repo)
     return repo
 
@@ -130,9 +132,10 @@ def entity_event_repository(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def event_score_repository(monkeypatch):
-    """An EventScoreRepository that stores every score it is given, unless a test says
-    otherwise."""
+    """An EventScoreRepository with no score for the Event that stores every score it is
+    given, unless a test says otherwise."""
     repo = AsyncMock(spec=EventScoreRepository)
+    repo.fetch_scored_aggregation_updated_at.return_value = None
     repo.persist_score_if_not_stale.side_effect = lambda score, expected: score
     monkeypatch.setattr(event_score_repository_module, "_event_score_repository", repo)
     return repo
@@ -164,6 +167,13 @@ def adapter(monkeypatch):
         pytest.param(SentimentEnum.NEUTRAL, SentimentEnum.NEUTRAL, 1, id="neutral"),
     ],
 )
+@pytest.mark.parametrize(
+    "scored_aggregation_updated_at",
+    [
+        pytest.param(None, id="never_scored"),
+        pytest.param(datetime(2026, 9, 8, 2, 0, tzinfo=UTC), id="earlier_version_scored"),
+    ],
+)
 async def score_event_success(
     event_repository,
     entity_event_repository,
@@ -172,13 +182,17 @@ async def score_event_success(
     hkex_label,
     mingpao_label,
     direction,
+    scored_aggregation_updated_at,
 ):
     """
     HKEX (weight 9) at 0.8 and MINGPAO (weight 6) at 0.4: strength 9.6 / 15 = 0.64, authority 9,
     heat 2 of 4 sources, so base 9 * 0.30 + 9 * 0.25 + 6.4 * 0.15 + 5 * 0.10 = 6.41. Without an
     LLM impact, direction is the sign of the weighted sentiment, +1 when it is 0, and the final
-    score is 6.41 * 0.67.
+    score is 6.41 * 0.67. An Event scored at an earlier version is scored the same way.
     """
+    event_score_repository.fetch_scored_aggregation_updated_at.return_value = (
+        scored_aggregation_updated_at
+    )
     entity_event_repository.fetch_entity_events_for_event.return_value = [
         _entity_event("HKEX", hkex_label, 0.8),
         _entity_event("MINGPAO", mingpao_label, 0.4),
@@ -188,7 +202,9 @@ async def score_event_success(
     await ScoringService(CONFIG).score_event(EVENT_ID)
 
     event_repository.fetch_event.assert_awaited_once_with(EVENT_ID)
+    event_score_repository.fetch_scored_aggregation_updated_at.assert_awaited_once_with(EVENT_ID)
     entity_event_repository.fetch_entity_events_for_event.assert_awaited_once_with(EVENT_ID)
+    event_repository.fetch_aggregation_updated_at.assert_awaited_once_with(EVENT_ID)
     score, expected = event_score_repository.persist_score_if_not_stale.await_args.args
     assert expected == AGGREGATION_UPDATED_AT
     assert isinstance(score.score_id, UUID)
@@ -224,6 +240,49 @@ async def score_event_success(
     event_repository.update_brief_summary.assert_awaited_once_with(
         EVENT_ID, VersionedMetadata("v1.0.0", SUMMARY), AGGREGATION_UPDATED_AT, False
     )
+
+
+async def score_event_already_scored(
+    adapter, event_repository, entity_event_repository, event_score_repository, redis_stream
+):
+    """A version already scored is announced again, with nothing loaded, summarized or
+    written."""
+    event_score_repository.fetch_scored_aggregation_updated_at.return_value = AGGREGATION_UPDATED_AT
+
+    await ScoringService(CONFIG).score_event(EVENT_ID)
+
+    event_score_repository.fetch_scored_aggregation_updated_at.assert_awaited_once_with(EVENT_ID)
+    redis_stream.publish.assert_awaited_once_with(
+        "stream:event_scored", {"event_id": str(EVENT_ID), "v": "1"}
+    )
+    entity_event_repository.fetch_entity_events_for_event.assert_not_awaited()
+    adapter.generate_structured.assert_not_awaited()
+    event_repository.update_brief_summary.assert_not_awaited()
+    event_score_repository.persist_score_if_not_stale.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "current",
+    [
+        pytest.param(datetime(2026, 9, 8, 3, 0, 9, tzinfo=UTC), id="re_aggregated"),
+        pytest.param(None, id="deleted"),
+    ],
+)
+async def score_event_stale_before_write(
+    event_repository, event_score_repository, redis_stream, current
+):
+    """An Event re-aggregated or gone once its summary is stored gets no score, so none is
+    announced; the summary stays stored."""
+    event_repository.fetch_aggregation_updated_at.return_value = current
+
+    await ScoringService(CONFIG).score_event(EVENT_ID)
+
+    event_repository.fetch_aggregation_updated_at.assert_awaited_once_with(EVENT_ID)
+    event_repository.update_brief_summary.assert_awaited_once_with(
+        EVENT_ID, VersionedMetadata("v1.0.0", SUMMARY), AGGREGATION_UPDATED_AT, False
+    )
+    event_score_repository.persist_score_if_not_stale.assert_not_awaited()
+    redis_stream.publish.assert_not_awaited()
 
 
 async def score_event_summary_fallback(adapter, event_repository, redis_stream):
@@ -274,8 +333,8 @@ async def score_event_summary_failed(
     redis_stream.publish.assert_not_awaited()
 
 
-async def score_event_stale(event_score_repository, redis_stream):
-    """An Event re-aggregated since it was read gets no score, so none is announced."""
+async def score_event_stale_at_write(event_score_repository, redis_stream):
+    """An Event re-aggregated as its score is written gets no score, so none is announced."""
     event_score_repository.persist_score_if_not_stale.side_effect = None
     event_score_repository.persist_score_if_not_stale.return_value = None
 
