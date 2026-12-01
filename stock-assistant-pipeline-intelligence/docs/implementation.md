@@ -563,7 +563,7 @@ class ScoringConfig:
     batch_timeout_ms: int                  # env: SCORING_BATCH_TIMEOUT_MS (default 5000)
     max_concurrent: int                    # env: SCORING_MAX_CONCURRENT
     max_retry: int                         # env: SCORING_MAX_RETRY (default 3)
-    source_config_ttl_s: int               # env: SOURCE_CONFIG_TTL_S
+    source_config_ttl_s: int               # env: SOURCE_CONFIG_TTL_S (default 3600)
     admin_api_url: str                     # env: MWP_ADMIN_API_URL — local dev default: http://localhost:8080
                                             # (Spring Boot's conventional port; admin/ doesn't exist yet, confirm
                                             # once application.yml is written, admin-tad.md). Excludes "/v1" —
@@ -1526,13 +1526,11 @@ class RedisStateClient:
     async def incr(self, key: str) -> int: ...
     async def delete(self, key: str) -> None: ...
     async def exists(self, key: str) -> bool: ...
-    async def expire(self, key: str, ttl_s: int) -> None: ...
     async def rename(self, src: str, dst: str) -> None: ...
     async def hget(self, key: str, field: str) -> Optional[str]: ...
     async def hgetall(self, key: str) -> Optional[dict[str, str]]: ...
     async def mget(self, keys: list[str]) -> list[Optional[str]]: ...
     async def hmget(self, key: str, fields: list[str]) -> dict[str, Optional[str]]: ...
-    async def hset(self, key: str, fields: dict[str, str]) -> None: ...
     async def hlen(self, key: str) -> int: ...
     async def scan(self, pattern: str) -> list[str]: ...
     async def multi_exec(self, build: Callable[[redis.asyncio.client.Pipeline], None]) -> None: ...
@@ -1544,9 +1542,9 @@ class RedisStateClient:
 
 | Method | Wraps | Notes |
 |---|---|---|
-| `get`/`set`/`incr`/`delete`/`exists`/`expire`/`rename` | `GET`/`SET`/`INCR`/`DEL`/`EXISTS`/`EXPIRE`/`RENAME` | — |
+| `get`/`set`/`incr`/`delete`/`exists`/`rename` | `GET`/`SET`/`INCR`/`DEL`/`EXISTS`/`RENAME` | — |
 | `mget` | `MGET` | One atomic read of several keys, in order; `None` for a missing key |
-| `hget`/`hgetall`/`hmget`/`hset`/`hlen` | `HGET`/`HGETALL`/`HMGET`/`HSET`/`HLEN` | `hgetall` returns `None` if the key doesn't exist (vs. redis-py's empty-dict default) so callers can distinguish "no such key" from "empty hash" |
+| `hget`/`hgetall`/`hmget`/`hlen` | `HGET`/`HGETALL`/`HMGET`/`HLEN` | `hgetall` returns `None` if the key doesn't exist (vs. redis-py's empty-dict default) so callers can distinguish "no such key" from "empty hash" |
 | `scan(pattern)` | `SCAN` (cursor loop, collected) | Returns the full matching key list, each key once (SCAN may return a key more than once) — every current caller (§12.5, §10.4) consumes the whole result anyway, so there's no streaming/cursor-exposing variant |
 | `multi_exec(build)` | `MULTI`/`EXEC` | `build` receives a `redis.asyncio.client.Pipeline` and queues commands on it (`pipe.set(...)`, `pipe.delete(...)`, `pipe.rename(...)`, ...) — nothing is sent to Redis until `EXEC`, so every queued command commits atomically together. This is the primitive `CacheStore.write_cache_version()` (§10.4) builds its atomic swap on |
 | `ping()` | `PING` | Live connectivity check for `GET /v1/health` (§15.2); raises redis errors untranslated |
@@ -2754,16 +2752,27 @@ def create_news_client(http_client: httpx.AsyncClient, base_url: str) -> NewsCli
 ### 9.2 `app/clients/admin_client.py` — `AdminClient`
 
 ```python
+class SourceConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    source_name: str
+    authority_weight: float
+
+class _SourcesResponse(BaseModel):
+    sources: list[SourceConfig]
+
 class AdminClient:
     def __init__(self, http_client: httpx.AsyncClient, base_url: str): ...
 
     @translate_client_errors(upstream="Admin", category=ErrorCategory.ADMIN_CLIENT)
-    async def fetch_sources(self) -> list[dict]:
-        """GET {base_url}/v1/sources (docs/api.md §4.3). Returns
-        [{"source_name": ..., "authority_weight": ...}, ...] for all active sources.
-        Raises ServiceUnavailableError (COMMON-5002) on a network failure or a non-2xx
-        response, per §9's translate_client_errors."""
+    async def fetch_sources(self) -> list[SourceConfig]:
+        """GET {base_url}/v1/sources (docs/api.md §4.3): every active source."""
+        response = await self._http_client.get(f"{self._base_url}/v1/sources")
+        response.raise_for_status()
+        return _SourcesResponse.model_validate_json(response.content).sources
 ```
+
+`SourceConfig` keeps only the two fields SAPI reads; the response's other fields are ignored. Per §9's `translate_client_errors`, a network failure or error status raises `ServiceUnavailableError` (`COMMON-5002`) and a body without this shape `ParseError` (`COMMON-6000`).
 
 `AdminClient` is a singleton + getter, like `NewsClient` (§9.1):
 
@@ -4712,24 +4721,15 @@ Owns the `source:config` key, built on `RedisStateClient`'s generic primitives; 
 Two independent functions: `source_weights` is scoped to this Event's sources, `total_active_sources` is a global count. `get_source_weights()` calls `AdminClient` on a cold miss; `count_active_sources()` only reads Redis and falls back to its config value, since a full Admin refresh just for a count isn't worth the round-trip.
 
 ```python
-from app.common.errors import ServiceUnavailableError
-
 _SOURCE_CONFIG_KEY = "source:config"
+_REDIS_UNREACHABLE = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)
 _DEFAULT_TIER_WEIGHTS = {"P1": 9.0, "P2": 6.0, "P3": 4.0}   # fallback only — see below
 
 _SOURCE_TIER = {
     "HKEX": "P1", "MINGPAO": "P2", "AASTOCKS": "P2", "YAHOO_HK": "P2",
 }   # Mirrors admin-tad.md §4.1's data_sources seed data (authority_weight 9.0/6.0/6.0/6.0) and SADI's
-    # 4 source_name values (stock-assistant-data-ingestion/docs/implementation.md §8.4). Dual-failure
-    # fallback only (Admin unreachable AND source:config cold); update if admin-tad.md's sources/tiers change.
-
-def _admin_tier_for(source_name: str) -> Optional[str]:
-    return _SOURCE_TIER.get(source_name)   # None for an unrecognized source_name — the
-                                            # caller's _DEFAULT_TIER_WEIGHTS.get(..., 0.0)
-                                            # already handles that safely (weight 0.0)
-
-def _fallback_weights(source_names: list[str]) -> dict[str, float]:
-    return {name: _DEFAULT_TIER_WEIGHTS.get(_admin_tier_for(name), 0.0) for name in source_names}
+    # 4 source_name values (stock-assistant-data-ingestion/docs/implementation.md §8.4). Fallback only
+    # (Admin unreachable or empty AND source:config cold); update if admin-tad.md's sources/tiers change.
 
 async def get_source_weights(config: ScoringConfig, source_names: list[str]) -> dict[str, float]:
     """
@@ -4737,42 +4737,64 @@ async def get_source_weights(config: ScoringConfig, source_names: list[str]) -> 
     requested names came back — a cold key, or one that expired since the last read — call
     AdminClient.fetch_sources(), write the result with TTL=SOURCE_CONFIG_TTL_S, and serve from
     it. Reading first (no separate EXISTS) means a key expiring mid-call can't yield an empty
-    result that silently scores every source 0.0. If Admin fails — or returns no sources, which can't be cached (Redis rejects an
-    empty HSET) and isn't a usable config anyway — fall back to default tier weights
-    (P1=9, P2=6, P3=4) via the local _SOURCE_TIER mirror (above), without caching them.
+    result that silently scores every source 0.0. If Admin fails — or returns no sources, which
+    can't be cached (Redis rejects an empty HSET) and isn't a usable config anyway — fall back to
+    default tier weights (P1=9, P2=6, P3=4) via the local _SOURCE_TIER mirror (above), without
+    caching them.
     """
     state_client = get_redis_state_client()   # §6.2
     admin_client = get_admin_client()         # §9.2
-    raw = await state_client.hmget(_SOURCE_CONFIG_KEY, source_names)
-    cached = {name: float(value) for name, value in raw.items() if value is not None}
-    if cached:
-        return cached   # a single missing name is an unknown source — the caller weighs it 0.0
+    with _translated_redis_errors():
+        cached = await state_client.hmget(_SOURCE_CONFIG_KEY, source_names)
+    weights = {name: float(value) for name, value in cached.items() if value is not None}
+    if weights:
+        return weights   # a single missing name is an unknown source — the caller weighs it 0.0
 
     try:
         sources = await admin_client.fetch_sources()
-    except ServiceUnavailableError:
-        return _fallback_weights(source_names)
+    except ServiceUnavailableError as exc:
+        logger.log(exc.log_level, exc.dev_message, exc_info=exc)
+        return _get_fallback_weights(source_names)
     if not sources:
         logger.warning("source_config_empty_from_admin")
-        return _fallback_weights(source_names)
-    weights = {s["source_name"]: str(s["authority_weight"]) for s in sources}
-    await state_client.hset(_SOURCE_CONFIG_KEY, weights)
-    await state_client.expire(_SOURCE_CONFIG_KEY, config.source_config_ttl_s)
-    return {name: float(weights[name]) for name in source_names if name in weights}
+        return _get_fallback_weights(source_names)
+
+    fetched = {source.source_name: source.authority_weight for source in sources}
+
+    def queue_write(pipe):
+        pipe.hset(_SOURCE_CONFIG_KEY, mapping={name: str(weight) for name, weight in fetched.items()})
+        pipe.expire(_SOURCE_CONFIG_KEY, config.source_config_ttl_s)
+
+    with _translated_redis_errors():
+        await state_client.multi_exec(queue_write)   # §6.2 — never a key without its TTL
+    return {name: fetched[name] for name in source_names if name in fetched}
 
 async def count_active_sources(config: ScoringConfig) -> int:
     """
     HLEN source:config: the global source count, not scoped to one Event. Never calls
-    AdminClient: a cold or missing key falls back to config.total_active_sources_default
+    AdminClient: a cold key falls back to config.total_active_sources_default
     (system-design.md §5.6). Read-only; get_source_weights()'s refresh keeps the hash warm.
     """
-    total = await get_redis_state_client().hlen(_SOURCE_CONFIG_KEY)   # §6.2 — 0 on a missing/empty key
-    return total if total > 0 else config.total_active_sources_default
+    with _translated_redis_errors():
+        count = await get_redis_state_client().hlen(_SOURCE_CONFIG_KEY)   # 0 on a missing key
+    return count if count > 0 else config.total_active_sources_default
+
+def _get_fallback_weights(source_names: list[str]) -> dict[str, float]:
+    weights = {}
+    for name in source_names:
+        tier = _SOURCE_TIER.get(name)
+        weights[name] = _DEFAULT_TIER_WEIGHTS[tier] if tier is not None else 0.0   # unknown source: 0.0
+    return weights
+
+@contextmanager
+def _translated_redis_errors() -> Iterator[None]:
+    try:
+        yield
+    except _REDIS_UNREACHABLE as exc:
+        raise ServiceUnavailableError(f"Redis state connection error: {exc!r}", category=ErrorCategory.REDIS) from exc
 ```
 
-`except ServiceUnavailableError`, not `except Exception`, so an unrelated bug (e.g. a `KeyError` from a malformed response) isn't treated as an outage.
-
-> `_admin_tier_for(name)` is used only by the dual-failure fallback branch above; Admin's `data_sources` table (admin-tad.md §4.1) remains the source of truth for tiers.
+`except ServiceUnavailableError`, not `except Exception`, so an unrelated failure (e.g. a `ParseError` from a malformed response) isn't treated as an outage. An unreachable state Redis is raised as `ServiceUnavailableError` (§13.6), never answered with fallback weights.
 
 ### 13.6 Error Handling (system-design.md §5.11)
 
@@ -4783,7 +4805,7 @@ async def count_active_sources(config: ScoringConfig) -> int:
 | BriefSummarySkill: `LLMSchemaViolationError` | Fallback applied inside the Skill (§8.3) — `result.failure_reason` stays `None`; `ScoringService.score_event()` continues normally |
 | EventLLMScoringSkill: `LLMSchemaViolationError` | Fallback applied inside the Skill (§8.4) — `result.failure_reason` stays `None`; `ScoringService.score_event()` continues normally |
 | Either Skill: `LLMRateLimitError`/`LLMProviderError`/`LLMAuthenticationError` | Caught inside `SkillBase.run()` (§8.1, inherited by both Skills) → `result.failure_reason=err` (the caught exception itself), never raised by `run()` itself; `ScoringService.score_event()` logs the Skill's completion event from `result.skill_log` and re-raises `result.failure_reason` directly, same as `find_entity_events()` (§11.1); `ScoringConsumer` calls `WorkerPool.trigger_backoff()` only for `LLMRateLimitError`, removes from `_in_process`, does not ACK either way. `LLMAuthenticationError` is logged at CRITICAL, its own `log_level` (§7.2) |
-| `source:config` unreachable | The Redis error propagates from `get_source_weights()`/`count_active_sources()` (§13.5) — no fallback weights, no Admin call — to `ScoringConsumer`'s outer `except Exception` (§13.2); do not ACK (rationale: system-design.md §5.11) |
+| `source:config` unreachable | `get_source_weights()`/`count_active_sources()` (§13.5) raise `ServiceUnavailableError` — no fallback weights, no Admin call — to `ScoringConsumer._process_one()`'s `except SAPIError`, logged at its own level (§13.2); do not ACK (rationale: system-design.md §5.11). Translated there, not left a raw redis error, so it isn't mistaken for a stream outage that pauses the whole loop |
 | DB write failure | `_db_write_with_retry()` exhausts retries inside `EventRepository.update_brief_summary()`/`EventScoreRepository.persist_score_if_not_stale()` (§10.2/§10.3), raises `ServiceUnavailableError` or `DatabaseError`; propagates uncaught to `ScoringConsumer._process_one()`'s `except SAPIError`, logged at its own level (§13.2); do not ACK |
 | `RedisStreamClient` unreachable | Per §6.1 |
 
@@ -5313,10 +5335,11 @@ CACHE_UNAVAILABLE = "SAPI-5001"            # Morning Brief cache has no current 
 
 #### `app/common/error_categories.py` — Error Categories
 
-The part of SAPI an error was raised from. Every raise site sets one, by where the raising code lives: anything under `app/common/` uses `COMMON`, except the HK Stock List (§4.2), which has its own; other packages use their own member (`app/aggregation/` → `AGGREGATION`, `app/config.py` → `CONFIG`, `app/db/` → `DB`, `app/entity_analysis/` → `ENTITY_ANALYSIS`, `app/llm/` → `LLM`, `app/clients/news_client.py` → `NEWS_CLIENT`, `app/redis/` → `REDIS`, `app/scoring/` → `SCORING`). Each ticket adds the members it first uses. Raise-site samples elsewhere in this doc leave `category` out; every real raise site passes one.
+The part of SAPI an error was raised from. Every raise site sets one, by where the raising code lives: anything under `app/common/` uses `COMMON`, except the HK Stock List (§4.2), which has its own; other packages use their own member (`app/clients/admin_client.py` → `ADMIN_CLIENT`, `app/aggregation/` → `AGGREGATION`, `app/config.py` → `CONFIG`, `app/db/` → `DB`, `app/entity_analysis/` → `ENTITY_ANALYSIS`, `app/llm/` → `LLM`, `app/clients/news_client.py` → `NEWS_CLIENT`, `app/redis/` → `REDIS`, `app/scoring/` → `SCORING`). Each ticket adds the members it first uses. Raise-site samples elsewhere in this doc leave `category` out; every real raise site passes one.
 
 ```python
 class ErrorCategory(StrEnum):
+    ADMIN_CLIENT = "ADMIN_CLIENT"
     AGGREGATION = "AGGREGATION"
     COMMON = "COMMON"
     CONFIG = "CONFIG"

@@ -575,18 +575,18 @@ This document does not introduce new design — every ticket below implements so
 **Depends on:** Scoring: Rule Score & Persist (for `get_source_weights()`/`count_active_sources()` and their tier-default fallback); Startup & Health: Fetch & Cache HK Stock List (for the shared `httpx` client)
 **Scope:** Read each source's authority weight and the active-source count from `source:config`, refreshing it from Admin on a cold key; the tier defaults become the Admin-failure fallback (impl.md §9.2, §13.5; design.md §1.5).
 - `app/config.py`: `ScoringConfig.source_config_ttl_s`/`admin_api_url`.
-- `app/clients/errors.py`: `AdminClientError`.
+- `app/common/error_categories.py`: `ErrorCategory.ADMIN_CLIENT`.
 - `app/clients/admin_client.py`: `AdminClient.fetch_sources()` + `create_admin_client()`/`get_admin_client()` (§9.2).
-- `app/redis/state_client.py`: `hmget()`/`hlen()`/`hset()`/`expire()` (§6.2) — not `exists()`, which nothing needs.
+- `app/redis/state_client.py`: `hmget()`/`hlen()` (§6.2) — `source:config` is written through the existing `multi_exec()`.
 - `app/scoring/rule_score.py`: `get_source_weights()` and `count_active_sources()` in full (§13.5).
 - `app/main.py`: `create_admin_client()` (§16).
 **Acceptance criteria** (per impl.md §9.2, §13.5):
 - A warm `source:config` is served with a single `HMGET`, without calling Admin.
 - A cold key — or one that expires between calls — returns nothing from `HMGET`, so Admin is called once, every source is cached with `SOURCE_CONFIG_TTL_S`, and the requested weights are served; it never returns an empty result while Admin is reachable.
-- Admin failing (`AdminClientError`) or returning an empty list falls back to P1/P2/P3 tier weights, caches nothing, and (empty list) logs `source_config_empty_from_admin`; an unrecognised `source_name` weighs 0.0.
+- Admin failing (`ServiceUnavailableError`) or returning an empty list falls back to P1/P2/P3 tier weights, caches nothing, and (empty list) logs `source_config_empty_from_admin`; an unrecognised `source_name` weighs 0.0.
 - Any other exception (e.g. a malformed response) propagates rather than being treated as an Admin outage.
 - `count_active_sources()` never calls Admin: `HLEN` when warm, `TOTAL_ACTIVE_SOURCES_DEFAULT` when cold.
-- A state-Redis failure propagates from `get_source_weights()` and `count_active_sources()` — no fallback weights, no Admin call — so the message is left un-ACKed and retried (impl.md §13.6).
+- A state-Redis failure raises `ServiceUnavailableError` from `get_source_weights()` and `count_active_sources()` — no fallback weights, no Admin call — so the message is left un-ACKed and retried (impl.md §13.6).
 - A scored Event's `source_authority_score`/`source_heat_score` reflect Admin's weights and the `HLEN` count.
 - `AdminClient` never leaks a raw `httpx` exception.
 - Unit-tested against mocked `httpx`/Redis.
