@@ -153,6 +153,23 @@ async def persist_score_if_not_stale_stale(db):
     assert args[11] == AGGREGATION_UPDATED_AT
 
 
+async def fetch_scored_aggregation_updated_at_success(db):
+    db.fetch_one.return_value = {"scored_aggregation_updated_at": AGGREGATION_UPDATED_AT}
+
+    assert await EventScoreRepository(db).fetch_scored_aggregation_updated_at(EVENT_ID) == (
+        AGGREGATION_UPDATED_AT
+    )
+    db.fetch_one.assert_awaited_once_with(
+        repository_module._SELECT_SCORED_AGGREGATION_UPDATED_AT_SQL, EVENT_ID
+    )
+
+
+async def fetch_scored_aggregation_updated_at_not_scored(db):
+    db.fetch_one.return_value = None
+
+    assert await EventScoreRepository(db).fetch_scored_aggregation_updated_at(EVENT_ID) is None
+
+
 def get_event_score_repository_not_initialized():
     with pytest.raises(ServiceUnavailableError):
         repository_module.get_event_score_repository()

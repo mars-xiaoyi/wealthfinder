@@ -1,6 +1,7 @@
 import dataclasses
 import json
 from datetime import datetime
+from uuid import UUID
 
 import asyncpg
 
@@ -35,6 +36,10 @@ _UPSERT_EVENT_SCORE_SQL = """
         updated_at = now()
     RETURNING *
 """
+
+_SELECT_SCORED_AGGREGATION_UPDATED_AT_SQL = (
+    "SELECT scored_aggregation_updated_at FROM event_scores WHERE event_id = $1"
+)
 
 
 def _row_to_event_score(row: asyncpg.Record) -> EventScore:
@@ -104,6 +109,14 @@ class EventScoreRepository:
         # values' key order is _UPSERT_EVENT_SCORE_SQL's $1...$11 order.
         row = await self._db.execute_returning(_UPSERT_EVENT_SCORE_SQL, *values.values())
         return _row_to_event_score(row) if row is not None else None
+
+    async def fetch_scored_aggregation_updated_at(self, event_id: UUID) -> datetime | None:
+        """
+        Return the aggregation_updated_at of the Event version its stored score was computed
+        for, or None if the Event has no score.
+        """
+        row = await self._db.fetch_one(_SELECT_SCORED_AGGREGATION_UPDATED_AT_SQL, event_id)
+        return row["scored_aggregation_updated_at"] if row is not None else None
 
 
 _event_score_repository: EventScoreRepository | None = None
