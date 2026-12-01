@@ -662,7 +662,7 @@ This document does not introduce new design — every ticket below implements so
 - `app/config.py`: `ScoringConfig.max_retry`.
 - `ScoringConsumer`: `start()` runs both loops in one `asyncio.TaskGroup`; `_reclaim_loop()` dead-letters to `stream:scoring_dead_letter` at `SCORING_MAX_RETRY` and otherwise calls the same `_process_one()`; each sweep wrapped in `except Exception` → `scoring_reclaim_sweep_failed`.
 - The message shape check (`v` and `event_id`) immediately after `read_from()`/`autoclaim()`, each message handled in isolation (§6.1).
-- `ScoringConsumer._process_one()`: the `_in_process` guard (§13.2), shared by both loops.
+- `ScoringConsumer._route()`: the `_in_process` guard (§13.2), shared by both loops, ahead of the retry-exhaustion check.
 **Acceptance criteria** (per impl.md §6.1, §13.2):
 - An un-ACKed message (LLM failure, skipped in-flight duplicate) is reclaimed after `STREAM_CLAIM_TIMEOUT_MS` and scored.
 - At `delivery_count >= SCORING_MAX_RETRY`, dead-lettered with §6.1's payload and ACKed, unprocessed.

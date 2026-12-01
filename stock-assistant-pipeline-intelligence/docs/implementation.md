@@ -562,7 +562,7 @@ class ScoringConfig:
     batch_size: int                        # env: SCORING_BATCH_SIZE (default 10)
     batch_timeout_ms: int                  # env: SCORING_BATCH_TIMEOUT_MS (default 5000)
     max_concurrent: int                    # env: SCORING_MAX_CONCURRENT
-    max_retry: int                         # env: SCORING_MAX_RETRY
+    max_retry: int                         # env: SCORING_MAX_RETRY (default 3)
     source_config_ttl_s: int               # env: SOURCE_CONFIG_TTL_S
     admin_api_url: str                     # env: MWP_ADMIN_API_URL — local dev default: http://localhost:8080
                                             # (Spring Boot's conventional port; admin/ doesn't exist yet, confirm
@@ -1482,8 +1482,9 @@ Per system-design.md §12.1 "RedisStreamClient Reconnect": `read_from()`/`ack()`
 
 - **`config.consumer_name`** — each layer's own config (`EntityAnalysisConfig`/`AggregationConfig`/`ScoringConfig`/`CacheConfig`, §4.1) carries a `consumer_name` field, sourced from the `HOSTNAME` env var with a layer-specific fallback string for local/docker-compose runs (§4.1's note), so it's automatically unique per pod under horizontal scaling with no operator action required. Passed as the `consumer` argument to every `read_from()`/`autoclaim()` call that layer makes.
 - **`_reclaim_loop()`** — a coroutine each layer's `start()` runs alongside its main consumer loop in one `asyncio.TaskGroup` (Layer Supervision, below) (**except Cache Layer — see §14.2's note; its reclaim step runs inside the single serial loop, not as a separate coroutine**). Wakes every `STREAM_CLAIM_TIMEOUT_MS` milliseconds and calls `autoclaim(stream, group, config.consumer_name, min_idle_ms=STREAM_CLAIM_TIMEOUT_MS, count=<layer's batch size>)`. The loop body is wrapped in `except Exception` (not bare `except:`, so `asyncio.CancelledError` still propagates for shutdown) that logs a warning and does not re-raise; Coroutine Monitoring (§16) is the backstop.
-- **Per-message isolation, in both loops.** Each message from a `read_from()` or `autoclaim()` batch is handled — shape check, retry-exhaustion check, routing — inside its own `except Exception` that logs a WARNING `<layer>_message_handling_failed` with `message_id` and `exc_info` and leaves that message un-ACKed (Redis unreachable is re-raised to the loop instead, Reconnect behaviour above), so one message's failure never abandons the rest of its batch (on the reclaim path, every message in the batch has already had its `delivery_count` incremented by `autoclaim()`, so an abandoned batch would push healthy messages toward dead-lettering unprocessed).
-- **Retry-exhaustion check, per reclaimed message, before anything else:**
+- **Per-message isolation, in both loops.** Each message from a `read_from()` or `autoclaim()` batch is handled — shape check, in-flight skip, retry-exhaustion check, routing — inside its own `except Exception` that logs a WARNING `<layer>_message_handling_failed` with `message_id` and `exc_info` and leaves that message un-ACKed (Redis unreachable is re-raised to the loop instead, Reconnect behaviour above), so one message's failure never abandons the rest of its batch (on the reclaim path, every message in the batch has already had its `delivery_count` incremented by `autoclaim()`, so an abandoned batch would push healthy messages toward dead-lettering unprocessed).
+- **Routing order, per message:** the shape check (above); then the in-flight skip (the layer's check-then-insert entry point, below), which leaves a message whose item is still being processed un-ACKed; then the retry-exhaustion check; then processing. The in-flight skip comes before the retry-exhaustion check so a message that is still being processed is never dead-lettered under it; the processing in flight ACKs it.
+- **Retry-exhaustion check, per reclaimed message:**
   ```python
   if reclaimed.delivery_count >= config.max_retry:   # ENTITY_ANALYSIS_MAX_RETRY / AGG_MAX_RETRY / SCORING_MAX_RETRY / CACHE_MAX_RETRY
       await redis_stream.dead_letter(
@@ -1494,7 +1495,7 @@ Per system-design.md §12.1 "RedisStreamClient Reconnect": `read_from()`/`ack()`
   ```
   A message failing the shape check (above) is dead-lettered the same way, with `DeadLetterReason.MALFORMED`.
   This is system-design.md §12.1's "Retry Count via delivery_count" policy — `delivery_count` comes from `autoclaim()` natively, so no separate Redis state tracks attempt counts.
-- **Below the retry-exhaustion check, a reclaimed message that still has budget left is routed through *the exact same synchronous check-then-insert entry point* as a freshly `read_from()`'d message** — never a second, separately-written processing path. This is not a style preference: the in-memory Set each layer uses to detect an already-in-flight duplicate (§11.2's `processing_cleaned_ids`, §12.2's `_enqueued`, §13.2's `_in_process`) is only a correctness guarantee if there is exactly one code path where a message can be marked "in progress," with no `await` between checking and marking it. A reclaimed message calling into a *different* function — even one that "does the same thing" — reopens exactly the race the guard exists to close. See each layer's own section for its specific entry-point method and why a duplicate delivery is safe.
+- **A reclaimed message is routed through *the exact same synchronous check-then-insert entry point* as a freshly `read_from()`'d message** — never a second, separately-written processing path. This is not a style preference: the in-memory Set each layer uses to detect an already-in-flight duplicate (§11.2's `processing_cleaned_ids`, §12.2's `_enqueued`, §13.2's `_in_process`) is only a correctness guarantee if there is exactly one code path where a message can be marked "in progress," with no `await` between checking and marking it. A reclaimed message calling into a *different* function — even one that "does the same thing" — reopens exactly the race the guard exists to close. See each layer's own section for its specific entry-point method and why a duplicate delivery is safe.
 
 #### Layer Supervision — `asyncio.TaskGroup`
 
@@ -4532,40 +4533,43 @@ class ScoringConsumer:
 
     async def _reclaim_loop(self) -> None:
         """Every STREAM_CLAIM_TIMEOUT_MS, reclaims timed-out messages via
-        autoclaim(), dead-lettering ones past SCORING_MAX_RETRY — see
-        below."""
+        autoclaim() and routes each through _route() — see below."""
 ```
 
 #### In-flight Guard
 
-In-memory, owned by `ScoringConsumer`, no locking needed (asyncio single-threaded), on the same synchronous check-then-insert pattern as `CleanedNewsConsumer`'s `processing_cleaned_ids` (§11.2) and `AggregationConsumer`'s `_enqueued` (§12.2) — checked and inserted as the first thing `_process_one()` does, with no `await` in between, so it's safe against a duplicate arriving concurrently from `_reclaim_loop()` (§6.1), not just from the same `read_from()` batch. Cleared in a `finally` when processing ends (success, drop, or error); empty on restart.
+In-memory, owned by `ScoringConsumer`, no locking needed (asyncio single-threaded), on the same synchronous check-then-insert pattern as `CleanedNewsConsumer`'s `processing_cleaned_ids` (§11.2) and `AggregationConsumer`'s `_enqueued` (§12.2) — checked and inserted in `_route()`, the entry point both loops use, after the shape check and ahead of the retry-exhaustion check (§6.1's routing order), with no `await` in between, so it's safe against a duplicate arriving concurrently from `_reclaim_loop()` (§6.1), not just from the same `read_from()` batch. Cleared in a `finally` around `_process_one()` when processing ends (success, drop, error or cancellation); empty on restart.
 
 > `_in_process` closes before the DB fetch (§6.1), so a second trigger for the same `event_id` can't enter while the first is scoring. Each staleness checkpoint (§13.4) re-reads `events.aggregation_updated_at` (one cheap column) and compares it to the value captured at the start of `_process_one()`. The final conditional UPSERT (`persist_score_if_not_stale()`, §10.3) is the correctness mechanism; a re-aggregation during scoring costs at most one wasted pass.
 
 #### `_consumer_loop()` (see Flowchart, below)
 
-Reads batches (`read_from()`) and dispatches each message to `worker_pool` (`WorkerPool.dispatch()`, §11.3); nodes `A`–`ADD` of the flowchart below are its entire body.
+Reads batches (`read_from()`) and hands each message to `_route()` (flowchart below), which dispatches it to `worker_pool` (`WorkerPool.dispatch()`, §11.3).
 
-#### Method: `ScoringConsumer._process_one(event_id: UUID, message_id: str) -> None`
+#### Methods: `ScoringConsumer._route(message: StreamMessage) -> None`, `_process_one(event_id: UUID, message_id: str) -> None`
 
-Both `_consumer_loop()` (above) and `_reclaim_loop()` (below) call `_process_one(event_id, message_id)` — the diagram below is that shared method's body. Node `B` is the single call into `ScoringService.score_event(event_id)`, described above — its own internal steps aren't redrawn here.
+Both `_consumer_loop()` (above) and `_reclaim_loop()` (below) call `_route(message)`, which applies §6.1's per-message isolation and routing order and calls `_process_one(event_id, message_id)` for a message that passes; the diagram below is the two methods' body. Node `B` is the single call into `ScoringService.score_event(event_id)`, described above — its own internal steps aren't redrawn here.
 
 ```mermaid
 flowchart TD
-    A([_consumer_loop]) -->|read_from, empty| A
-    A -->|Message: event_id| GATE{event_id in\n_in_process Set?}
+    A([_consumer_loop / _reclaim_loop]) -->|read_from or autoclaim, empty| A
+    A -->|Message| SHAPE{v and event_id valid?}
+    SHAPE -->|No| DLM[dead_letter malformed\nACK]
+    SHAPE -->|Yes| GATE{event_id in\n_in_process Set?}
     GATE -->|Yes| SKIP[Skip - already being scored\nleave unACKed for this delivery]
-    GATE -->|No| ADD[Add to _in_process Set — no await\nbetween this check and this insert]
+    GATE -->|No| RETRY{Reclaimed and delivery_count\n>= SCORING_MAX_RETRY?}
+    RETRY -->|Yes| DLR[dead_letter retries_exhausted\nACK]
+    RETRY -->|No| ADD[Add to _in_process Set — no await\nbetween the check and this insert]
     ADD --> B[service.score_event event_id\nScoringService — see above]
     B -->|Returns normally\nscored or stale| P[Remove from _in_process\nACK]
     B -->|Raises LLMRateLimitError| H1[worker_pool.trigger_backoff\nRemove from _in_process\nDo not ACK]
     B -->|Raises LLMProviderError, LLMAuthenticationError,\nor LLMSchemaViolationError| H2[Remove from _in_process\nDo not ACK]
-    SKIP & P & H1 & H2 --> A
+    DLM & SKIP & DLR & P & H1 & H2 --> A
 ```
 
 > **Neither Skill's `run()` raises:** `score_event()` branches on `result.failure_reason`. `result.skill_log` is always populated, and `ScoringService` logs it as-is (both Skills take `event.event_id` directly, unlike `EntityAnalysisSkill`, §8.2).
 
-> **`_process_one()` uses the same three-tier `try`/`except` as `CleanedNewsConsumer` (§11.2)**, from the `_in_process` Set-insert onward: `LLMRateLimitError` (backoff, then logged), `SAPIError` (logged at its own `log_level` with its `dev_message` and `event_id` — covers every other `LLMError` re-raised by `score_event()`), and `Exception` (log ERROR `f"Unhandled exception: {exc!r}"` with `exc_info`, remove `event_id` from `_in_process` in a `finally`, leave unACKed, don't re-raise). A repeating failure dead-letters at `delivery_count >= SCORING_MAX_RETRY` → `stream:scoring_dead_letter` (§6.1).
+> **`_process_one()` uses the same three-tier `try`/`except` as `CleanedNewsConsumer` (§11.2)**: `LLMRateLimitError` (backoff, then logged), `SAPIError` (logged at its own `log_level` with its `dev_message` and `event_id` — covers every other `LLMError` re-raised by `score_event()`), and `Exception` (log ERROR `f"Unhandled exception: {exc!r}"` with `exc_info`, leave unACKed, don't re-raise). A repeating failure dead-letters at `delivery_count >= SCORING_MAX_RETRY` → `stream:scoring_dead_letter` (§6.1).
 
 #### `_reclaim_loop()` (§6.1's Reclaim and Dead Letter pattern, applied here)
 
@@ -4574,11 +4578,12 @@ Purpose : while True: await asyncio.sleep(STREAM_CLAIM_TIMEOUT_MS / 1000);
           try: autoclaim(stream=EventAggregatedStream.NAME,
           group=EventAggregatedStream.CONSUMER_GROUP, consumer=config.consumer_name,
           min_idle_ms=STREAM_CLAIM_TIMEOUT_MS, count=SCORING_BATCH_SIZE).
-          For each reclaimed message: if delivery_count >= SCORING_MAX_RETRY,
-          dead_letter() to ScoringDeadLetterStream (never reaches
-          _process_one()). Otherwise, extract event_id from fields and call
-          _process_one(event_id, message_id) — identical call as
-          _consumer_loop() uses.
+          Route each reclaimed message through _route(message) — the same
+          call _consumer_loop() makes: shape check, in-flight skip,
+          dead_letter() to ScoringDeadLetterStream at
+          delivery_count >= SCORING_MAX_RETRY, otherwise _process_one().
+          except Redis unreachable: log warning
+          scoring_redis_stream_unreachable — retried next tick.
           except Exception: log warning scoring_reclaim_sweep_failed
           with exc_info, do not re-raise — retried next tick.
 ```
