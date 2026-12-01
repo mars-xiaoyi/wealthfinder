@@ -53,8 +53,8 @@ MESSAGE_B = StreamMessage(id="2-0", fields={"entity_event_id": str(ID_B), "v": "
 # Later deliveries of A's EntityEvent, as separate stream entries.
 MESSAGE_A2 = StreamMessage(id="3-0", fields={"entity_event_id": str(ID_A), "v": "1"})
 MESSAGE_A3 = StreamMessage(id="4-0", fields={"entity_event_id": str(ID_A), "v": "1"})
-RECLAIMED_A = ReclaimedMessage(id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=2)
-RECLAIMED_B = ReclaimedMessage(id=MESSAGE_B.id, fields=MESSAGE_B.fields, delivery_count=2)
+RECLAIMED_MSG_A = ReclaimedMessage(id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=2)
+RECLAIMED_MSG_B = ReclaimedMessage(id=MESSAGE_B.id, fields=MESSAGE_B.fields, delivery_count=2)
 MALFORMED_FIELDS = [
     pytest.param({"v": "1"}, id="missing_entity_event_id"),
     pytest.param({"entity_event_id": "not-a-uuid", "v": "1"}, id="invalid_entity_event_id"),
@@ -180,7 +180,7 @@ async def start_malformed_message_dead_lettered(redis_stream, service, fields, r
     either path; the rest of its batch is processed as normal."""
     if reclaimed:
         malformed: StreamMessage = ReclaimedMessage(id="9-0", fields=fields, delivery_count=2)
-        await _run(redis_stream, [], [[malformed, RECLAIMED_B]])
+        await _run(redis_stream, [], [[malformed, RECLAIMED_MSG_B]])
     else:
         malformed = StreamMessage(id="9-0", fields=fields)
         await _run(redis_stream, [[malformed, MESSAGE_B]])
@@ -197,7 +197,7 @@ async def start_reclaimed_retries_exhausted(redis_stream, service):
         id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=CONFIG.max_retry
     )
 
-    await _run(redis_stream, [], [[exhausted, RECLAIMED_B]])
+    await _run(redis_stream, [], [[exhausted, RECLAIMED_MSG_B]])
 
     assert redis_stream.dead_letter.await_args_list == [
         _dead_letter_call(exhausted, "retries_exhausted")
@@ -417,10 +417,18 @@ async def start_final_flush_timed_out(redis_stream, service):
     service.flush.assert_awaited_once_with()
 
 
-async def start_reclaimed_in_flight_skipped(redis_stream, service):
+@pytest.mark.parametrize(
+    "delivery_count",
+    [pytest.param(2, id="retries_left"), pytest.param(3, id="retries_exhausted")],
+)
+async def start_reclaimed_in_flight_skipped(redis_stream, service, delivery_count):
     """A reclaimed message whose EntityEvent is still in flight from its first delivery is
-    skipped; the first delivery ACKs it once its outcome is final."""
+    skipped and not dead-lettered, even once out of retries; the first delivery ACKs it once
+    its outcome is final."""
     queued = asyncio.Event()
+    reclaimed = ReclaimedMessage(
+        id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=delivery_count
+    )
     pending: list[Callable[[], Awaitable[None]]] = []
 
     async def hold(entity_event_id, on_success, on_failure) -> None:
@@ -431,7 +439,7 @@ async def start_reclaimed_in_flight_skipped(redis_stream, service):
 
     async def claim_once_queued() -> list[StreamMessage]:
         await queued.wait()
-        return [RECLAIMED_A]
+        return [reclaimed]
 
     async def finish_first() -> list[StreamMessage]:
         await pending[0]()
@@ -454,7 +462,7 @@ async def start_reclaimed_in_flight_skipped(redis_stream, service):
 )
 async def start_reclaim_sweep_failed(redis_stream, service, error):
     """A failed sweep is retried on the next claim timeout, not raised."""
-    sleep = await _run(redis_stream, [], [error, [RECLAIMED_A]])
+    sleep = await _run(redis_stream, [], [error, [RECLAIMED_MSG_A]])
 
     assert sleep.await_args_list == [mock.call(CLAIM_SLEEP_S)] * 3
     assert redis_stream.autoclaim.await_args_list == [_claim_call()] * 3
@@ -512,7 +520,7 @@ async def start_restart_reprocesses_cancelled_entity_event(redis_stream, service
     consumer = AggregationConsumer(CONFIG, REDIS_CONFIG, DB_CONFIG)
     with mock.patch("asyncio.sleep", new=AsyncMock()):
         redis_stream.read_from.side_effect = fail_once_processing
-        redis_stream.autoclaim.side_effect = _side_effect([[RECLAIMED_A]])
+        redis_stream.autoclaim.side_effect = _side_effect([[RECLAIMED_MSG_A]])
         with pytest.raises(ExceptionGroup) as raised:
             await consumer.start()
 

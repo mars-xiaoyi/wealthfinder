@@ -41,8 +41,8 @@ MESSAGE_A = StreamMessage(id="1-0", fields={"event_id": str(ID_A), "v": "1"})
 MESSAGE_B = StreamMessage(id="2-0", fields={"event_id": str(ID_B), "v": "1"})
 # A later delivery of A's Event, as a separate stream entry.
 MESSAGE_A2 = StreamMessage(id="3-0", fields={"event_id": str(ID_A), "v": "1"})
-RECLAIMED_A = ReclaimedMessage(id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=2)
-RECLAIMED_B = ReclaimedMessage(id=MESSAGE_B.id, fields=MESSAGE_B.fields, delivery_count=2)
+RECLAIMED_MSG_A = ReclaimedMessage(id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=2)
+RECLAIMED_MSG_B = ReclaimedMessage(id=MESSAGE_B.id, fields=MESSAGE_B.fields, delivery_count=2)
 MALFORMED_FIELDS = [
     pytest.param({"v": "1"}, id="missing_event_id"),
     pytest.param({"event_id": "not-a-uuid", "v": "1"}, id="invalid_event_id"),
@@ -153,7 +153,7 @@ async def start_malformed_message_dead_lettered(redis_stream, service, fields, r
     either path; the rest of its batch is scored as normal."""
     if reclaimed:
         malformed: StreamMessage = ReclaimedMessage(id="9-0", fields=fields, delivery_count=2)
-        await _run(redis_stream, [], [[malformed, RECLAIMED_B]])
+        await _run(redis_stream, [], [[malformed, RECLAIMED_MSG_B]])
     else:
         malformed = StreamMessage(id="9-0", fields=fields)
         await _run(redis_stream, [[malformed, MESSAGE_B]])
@@ -170,7 +170,7 @@ async def start_reclaimed_retries_exhausted(redis_stream, service):
         id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=CONFIG.max_retry
     )
 
-    await _run(redis_stream, [], [[exhausted, RECLAIMED_B]])
+    await _run(redis_stream, [], [[exhausted, RECLAIMED_MSG_B]])
 
     assert redis_stream.dead_letter.await_args_list == [
         _dead_letter_call(exhausted, "retries_exhausted")
@@ -230,7 +230,7 @@ async def start_reclaimed_in_flight_skipped(redis_stream, service, delivery_coun
 async def start_reclaimed_scored(redis_stream, service):
     """A reclaimed message with deliveries left is scored and ACKed, and once its Event is
     done, a later delivery of it is scored again."""
-    await _run(redis_stream, [], [[RECLAIMED_A], [MESSAGE_A2]])
+    await _run(redis_stream, [], [[RECLAIMED_MSG_A], [MESSAGE_A2]])
 
     assert _scored_ids(service) == [ID_A, ID_A]
     assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_A), _ack_call(MESSAGE_A2)]
@@ -303,7 +303,7 @@ async def start_redis_unreachable_on_ack(redis_stream, service):
 )
 async def start_reclaim_sweep_failed(redis_stream, service, error):
     """A failed sweep is retried on the next claim timeout, not raised."""
-    sleep = await _run(redis_stream, [], [error, [RECLAIMED_A]])
+    sleep = await _run(redis_stream, [], [error, [RECLAIMED_MSG_A]])
 
     assert sleep.await_args_list == [mock.call(CLAIM_SLEEP_S)] * 3
     assert redis_stream.autoclaim.await_args_list == [_claim_call()] * 3
