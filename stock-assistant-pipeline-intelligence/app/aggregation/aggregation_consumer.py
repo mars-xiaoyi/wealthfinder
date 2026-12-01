@@ -49,7 +49,7 @@ class AggregationConsumer:
 
     async def start(self) -> None:
         """Consume stream:entity_event_completed until cancelled, persisting the active Events
-        once more when it stops. Raises ExceptionGroup."""
+        once more when it stops."""
         await self._redis_stream.create_group_if_not_exists(
             EntityEventCompletedStream.NAME, EntityEventCompletedStream.CONSUMER_GROUP
         )
@@ -136,19 +136,25 @@ class AggregationConsumer:
             logger.error(f"Unhandled exception: {exc!r}", exc_info=exc)
 
     async def _route(self, message: StreamMessage) -> None:
-        """Dead-letter a message that is out of retries or malformed, and route any other's
-        EntityEvent."""
+        """Skip a message whose EntityEvent is already in flight, dead-letter one that is
+        malformed or out of retries, and route any other's EntityEvent."""
         try:
+            entity_event_id = _get_valid_entity_event_id(message)
+            if entity_event_id is None:
+                await self._push_dead_letter(message, DeadLetterReason.MALFORMED)
+                return
+            # Ahead of the retry check, so a message whose EntityEvent is still in flight is
+            # never dead-lettered. No await between this check and the insert below. An
+            # EntityEvent waiting in its group's queue counts as in flight.
+            if entity_event_id in self._enqueued:
+                return
             if (
                 isinstance(message, ReclaimedMessage)
                 and message.delivery_count >= self._config.max_retry
             ):
                 await self._push_dead_letter(message, DeadLetterReason.RETRIES_EXHAUSTED)
                 return
-            entity_event_id = _get_valid_entity_event_id(message)
-            if entity_event_id is None:
-                await self._push_dead_letter(message, DeadLetterReason.MALFORMED)
-                return
+            self._enqueued.add(entity_event_id)
             await self._route_one(entity_event_id, message.id)
         except _REDIS_UNREACHABLE:
             raise
@@ -168,12 +174,7 @@ class AggregationConsumer:
         )
 
     async def _route_one(self, entity_event_id: UUID, message_id: str) -> None:
-        """Route the EntityEvent to be merged, unless it is already in flight."""
-        # No await between this check and the insert. An EntityEvent waiting in its group's
-        # queue counts as in flight.
-        if entity_event_id in self._enqueued:
-            return
-        self._enqueued.add(entity_event_id)
+        """Route the EntityEvent to be merged."""
         try:
             await self._service.process_entity_event(
                 entity_event_id,

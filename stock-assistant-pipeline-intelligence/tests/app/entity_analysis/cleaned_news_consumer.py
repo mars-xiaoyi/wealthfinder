@@ -54,9 +54,9 @@ ID_C = UUID("00000000-0000-0000-0000-00000000000c")
 MESSAGE_A = StreamMessage(id="1-0", fields={"cleaned_id": str(ID_A), "v": "1"})
 MESSAGE_B = StreamMessage(id="2-0", fields={"cleaned_id": str(ID_B), "v": "1"})
 MESSAGE_C = StreamMessage(id="3-0", fields={"cleaned_id": str(ID_C), "v": "1"})
-RECLAIMED_A = ReclaimedMessage(id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=2)
-RECLAIMED_B = ReclaimedMessage(id=MESSAGE_B.id, fields=MESSAGE_B.fields, delivery_count=2)
-RECLAIMED_C = ReclaimedMessage(id=MESSAGE_C.id, fields=MESSAGE_C.fields, delivery_count=2)
+RECLAIMED_MSG_A = ReclaimedMessage(id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=2)
+RECLAIMED_MSG_B = ReclaimedMessage(id=MESSAGE_B.id, fields=MESSAGE_B.fields, delivery_count=2)
+RECLAIMED_MSG_C = ReclaimedMessage(id=MESSAGE_C.id, fields=MESSAGE_C.fields, delivery_count=2)
 MALFORMED_FIELDS = [
     pytest.param({"v": "1"}, id="missing_cleaned_id"),
     pytest.param({"cleaned_id": "not-a-uuid", "v": "1"}, id="invalid_cleaned_id"),
@@ -216,7 +216,7 @@ async def start_failed_analysis_reclaimed(redis_stream, service, error, backoffs
     service.find_entity_events.side_effect = [error, [], []]
 
     with mock.patch.object(WorkerPool, "trigger_backoff", autospec=True) as trigger_backoff:
-        await _run(redis_stream, [[MESSAGE_A, MESSAGE_B], []], [[RECLAIMED_A]])
+        await _run(redis_stream, [[MESSAGE_A, MESSAGE_B], []], [[RECLAIMED_MSG_A]])
 
     assert trigger_backoff.call_args_list == [mock.call(mock.ANY)] * backoffs
     assert service.find_entity_events.await_args_list == [
@@ -240,7 +240,7 @@ async def start_malformed_message_dead_lettered(redis_stream, service, fields, r
     either path; the rest of its batch is processed as normal."""
     if reclaimed:
         malformed: StreamMessage = ReclaimedMessage(id="9-0", fields=fields, delivery_count=2)
-        await _run(redis_stream, [], [[malformed, RECLAIMED_B]])
+        await _run(redis_stream, [], [[malformed, RECLAIMED_MSG_B]])
     else:
         malformed = StreamMessage(id="9-0", fields=fields)
         await _run(redis_stream, [[malformed, MESSAGE_B]])
@@ -257,7 +257,7 @@ async def start_reclaimed_retries_exhausted(redis_stream, service):
         id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=CONFIG.max_retry
     )
 
-    await _run(redis_stream, [], [[exhausted, RECLAIMED_B]])
+    await _run(redis_stream, [], [[exhausted, RECLAIMED_MSG_B]])
 
     assert redis_stream.dead_letter.await_args_list == [
         _dead_letter_call(exhausted, "retries_exhausted")
@@ -266,10 +266,17 @@ async def start_reclaimed_retries_exhausted(redis_stream, service):
     assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_B)]
 
 
-async def start_in_flight_duplicate_skipped(redis_stream, service):
-    """A message whose article is still being analysed is skipped and left un-ACKed; the
-    analysis in flight ACKs once it finishes."""
+@pytest.mark.parametrize(
+    "delivery_count",
+    [pytest.param(2, id="retries_left"), pytest.param(3, id="retries_exhausted")],
+)
+async def start_in_flight_duplicate_skipped(redis_stream, service, delivery_count):
+    """A message whose article is still being analysed is skipped and left un-ACKed, and not
+    dead-lettered even once out of retries; the analysis in flight ACKs once it finishes."""
     release = asyncio.Event()
+    reclaimed = ReclaimedMessage(
+        id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=delivery_count
+    )
 
     async def _analyse(cleaned_id: UUID) -> list[EntityEvent]:
         await release.wait()
@@ -277,7 +284,7 @@ async def start_in_flight_duplicate_skipped(redis_stream, service):
 
     async def _claim(*args: object, **kwargs: object) -> list[ReclaimedMessage]:
         if redis_stream.autoclaim.await_count == 1:
-            return [RECLAIMED_A]
+            return [reclaimed]
         release.set()
         raise asyncio.CancelledError
 
@@ -290,6 +297,7 @@ async def start_in_flight_duplicate_skipped(redis_stream, service):
     assert service.find_entity_events.await_args_list == [mock.call(ID_A)]
     assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_A)]
     assert redis_stream.autoclaim.await_count == 2
+    redis_stream.dead_letter.assert_not_awaited()
 
 
 async def start_loop_failure_stops_layer(redis_stream, service):
@@ -376,7 +384,7 @@ async def start_dead_letter_failure_isolated(redis_stream, service):
 )
 async def start_reclaim_sweep_failed(redis_stream, service, error):
     """A failed sweep is retried on the next claim timeout, not raised."""
-    sleep = await _run(redis_stream, [], [error, [RECLAIMED_A]])
+    sleep = await _run(redis_stream, [], [error, [RECLAIMED_MSG_A]])
 
     assert sleep.await_args_list == [mock.call(CLAIM_SLEEP_S)] * 3
     assert redis_stream.autoclaim.await_args_list == [_claim_call()] * 3
@@ -409,7 +417,7 @@ async def start_redis_unreachable_on_ack(redis_stream, service):
     error = redis.exceptions.ConnectionError("down")
     redis_stream.ack.side_effect = [error, error, None]
 
-    sleep = await _run(redis_stream, [[MESSAGE_A, MESSAGE_B]], [[RECLAIMED_A]])
+    sleep = await _run(redis_stream, [[MESSAGE_A, MESSAGE_B]], [[RECLAIMED_MSG_A]])
 
     # The reclaim loop's sleep interleaves with the consumer loop's, so compare without order.
     assert sorted(call.args[0] for call in sleep.await_args_list) == [
@@ -490,7 +498,7 @@ async def start_article_waiting_for_slot_in_flight(redis_stream, service):
     async def _claim(*args: object, **kwargs: object) -> list[ReclaimedMessage]:
         if redis_stream.autoclaim.await_count == 1:
             await analysing.wait()
-            return [RECLAIMED_C]
+            return [RECLAIMED_MSG_C]
         release.set()
         raise asyncio.CancelledError
 
@@ -538,7 +546,7 @@ async def start_loops_share_worker_pool(redis_stream, service):
         if redis_stream.autoclaim.await_count == 1:
             await batch_running.wait()
             asyncio.get_running_loop().call_soon(release.set)
-            return [RECLAIMED_C]
+            return [RECLAIMED_MSG_C]
         raise asyncio.CancelledError
 
     service.find_entity_events.side_effect = _analyse
