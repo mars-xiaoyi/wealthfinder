@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import contextlib
 import functools
 import json
@@ -14,7 +15,12 @@ import redis.asyncio
 import redis.exceptions
 import structlog
 
-from app import layer_tasks
+from app import layer_tasks, main
+from app.common.error_categories import ErrorCategory
+from app.llm import vertex_adapter
+from app.llm.adapter import LLMAdapter, StructuredLLMResponse
+from app.llm.errors import LLMError, LLMSchemaViolationError
+from app.models.event import BriefSummary
 from tests.integration.conftest import REFUSED_URL, Infra
 
 pytestmark = [pytest.mark.live, pytest.mark.timeout(120)]
@@ -35,8 +41,7 @@ _INSERT_ENTITY_EVENT_SQL = """
         event_type_primary, sentiment_label, sentiment_score, headline, entity_summary,
         additional_outcome, metadata, created_at, updated_at
     )
-    VALUES ($1, 'HKEX', $2, $6, $3, '00700', 'EARNINGS', $7, $8, '業績超預期',
-            '季度收入按年增長。', $4, $5, $3, $3)
+    VALUES ($1, 'HKEX', $2, $6, $3, '00700', 'EARNINGS', $7, $8, $9, $10, $4, $5, $3, $3)
 """
 _INSERT_EVENT_SQL = """
     INSERT INTO events (
@@ -73,10 +78,13 @@ class ScoringProbe:
     async def seed(
         self,
         constituents: list[tuple[str, str, float]] | None = None,
+        texts: list[tuple[str, str]] | None = None,
     ) -> uuid.UUID:
         """Store an Event of two EntityEvents, by default both MINGPAO POSITIVE 0.8, with its
-        entity_events, events and event_entity_map rows; returns its event_id."""
+        entity_events, events and event_entity_map rows; returns its event_id. texts are the
+        constituents' (headline, entity_summary), by default the same for both."""
         constituents = constituents or [("MINGPAO", "POSITIVE", 0.8)] * 2
+        texts = texts or [("業績超預期", "季度收入按年增長。")] * 2
         event_id = uuid.uuid4()
         published = [T0 - timedelta(hours=1), T0]
         entity_event_ids = [uuid.uuid4() for _ in published]
@@ -98,9 +106,12 @@ class ScoringProbe:
         conn = await asyncpg.connect(self._database_url)
         try:
             async with conn.transaction():
-                for entity_event_id, published_at, (source_name, label, score) in zip(
-                    entity_event_ids, published, constituents, strict=True
-                ):
+                for (
+                    entity_event_id,
+                    published_at,
+                    (source_name, label, score),
+                    (headline, entity_summary),
+                ) in zip(entity_event_ids, published, constituents, texts, strict=True):
                     await conn.execute(
                         _INSERT_ENTITY_EVENT_SQL,
                         entity_event_id,
@@ -111,6 +122,8 @@ class ScoringProbe:
                         source_name,
                         label,
                         score,
+                        headline,
+                        entity_summary,
                     )
                 await conn.execute(
                     _INSERT_EVENT_SQL,
@@ -145,6 +158,17 @@ class ScoringProbe:
             return await conn.fetch("SELECT * FROM event_scores WHERE event_id = $1", event_id)
         finally:
             await conn.close()
+
+    async def brief_summary(self, event_id: uuid.UUID) -> dict[str, Any] | None:
+        """The Event's stored brief_summary, or None if it has none."""
+        conn = await asyncpg.connect(self._database_url)
+        try:
+            value = await conn.fetchval(
+                "SELECT brief_summary FROM events WHERE event_id = $1", event_id
+            )
+        finally:
+            await conn.close()
+        return json.loads(value) if value is not None else None
 
     async def scored(self) -> list[dict[str, str]]:
         """The fields of every stream:event_scored entry, oldest first."""
@@ -227,11 +251,54 @@ async def probe(infra: Infra) -> AsyncIterator[ScoringProbe]:
     await stream.aclose()
 
 
+SUMMARY = BriefSummary(
+    summary_short="騰訊業績超預期",
+    summary_full="騰訊季度收入按年增長，盈利勝預期。",  # noqa: RUF001
+    key_numbers=["收入增長 12%"],
+)
+
+
+class FakeLLMAdapter(LLMAdapter):
+    """Stands in for Vertex AI: a BriefSummary call answers SUMMARY, or raises error when it
+    is set. calls counts the calls per output schema name."""
+
+    def __init__(self) -> None:
+        self.error: LLMError | None = None
+        self.calls: collections.Counter[str] = collections.Counter()
+
+    async def generate_structured(self, messages, output_schema, generation_config):
+        self.calls[output_schema.__name__] += 1
+        if self.error is not None:
+            raise self.error
+        return StructuredLLMResponse(
+            output=SUMMARY.model_copy(), input_tokens=800, output_tokens=120, latency_ms=10
+        )
+
+    async def close(self) -> None:
+        pass
+
+
+@pytest.fixture
+def fake_llm(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> FakeLLMAdapter:
+    """Unless the case is marked vertex, make the app's lifespan register a FakeLLMAdapter
+    instead of the Vertex AI adapter."""
+    fake = FakeLLMAdapter()
+    if request.node.get_closest_marker("vertex") is None:
+
+        def create_llm_adapter(config: object) -> FakeLLMAdapter:
+            monkeypatch.setattr(vertex_adapter, "_llm_adapter", fake)
+            return fake
+
+        monkeypatch.setattr(main, "create_llm_adapter", create_llm_adapter)
+    return fake
+
+
 @pytest.fixture
 def start_scoring(
-    start_app: Callable[..., object], hkex_urls: Callable[..., None]
+    start_app: Callable[..., object], hkex_urls: Callable[..., None], fake_llm: FakeLLMAdapter
 ) -> Callable[..., object]:
-    """start_app() with test timings; the HK Stock List is never needed, so HKEX is refused."""
+    """start_app() with test timings and, unless the case is marked vertex, FakeLLMAdapter;
+    the HK Stock List is never needed, so HKEX is refused."""
     hkex_urls(every=REFUSED_URL)
     return functools.partial(start_app, **SCORING_ENV)
 
@@ -523,3 +590,130 @@ async def start_malformed_messages_dead_lettered(start_scoring, probe, reclaimed
     ]
     assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
     assert await probe.pending() == {}
+
+
+# Brief summaries. E1's HKEX constituent (published an hour before MINGPAO's) carries the
+# highest source weight, so its headline is the extractive fallback.
+E1_TEXTS = [("騰訊公布季度業績", "騰訊公布季度業績。"), ("騰訊盈利勝預期", "騰訊盈利勝市場預期。")]
+# Realistic constituent texts for the cases that call the real Vertex AI.
+E1_REAL_TEXTS = [
+    (
+        "騰訊第三季收入增15%",
+        "騰訊控股公佈第三季業績，收入按年增長15%至1,670億元人民幣，非國際財務報告準則盈利按年增長19%至530億元，增值服務及廣告收入均錄得雙位數增長。",  # noqa: RUF001
+    ),
+    (
+        "騰訊盈利勝市場預期",
+        "騰訊季度盈利勝市場預期，遊戲及廣告業務表現強勁，管理層表示將繼續加大人工智能投資，並維持股份回購計劃。",  # noqa: RUF001
+    ),
+]
+VERTEX_WAIT_S = 60
+# A failed Vertex AI call (a rare 504, or a rate limit that lasts for a while) is retried every
+# 15 s, as in production, so one bad response doesn't decide the case: up to 5 calls (the 6th
+# delivery is dead-lettered) within the wait.
+VERTEX_RETRY_ENV = {"STREAM_CLAIM_TIMEOUT_MS": "15000", "SCORING_MAX_RETRY": "6"}
+VERTEX_RETRY_WAIT_S = 100
+# A project id the developer's credentials cannot access: Vertex AI answers 403.
+INACCESSIBLE_VERTEX_PROJECT = "sapi-it-no-access-7f3a9c"
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= char <= "\u9fff" for char in text)
+
+
+async def start_brief_summary_stored(start_scoring, probe, fake_llm):
+    """E1's summary is stored for the merge state it was made for, and the message is ACKed."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_TEXTS)
+
+    async with start_scoring():
+        await _wait_for(probe.group_created, 5)
+        await probe.add(event_id)
+        await _wait_scored(probe, event_id, 1)
+
+    assert await probe.brief_summary(event_id) == {
+        "version": "v1.0.0",
+        "aggregation_updated_at": "2026-09-08T03:00:00+00:00",
+        "fallback": False,
+        "output": {
+            "summary_short": "騰訊業績超預期",
+            "summary_full": "騰訊季度收入按年增長，盈利勝預期。",  # noqa: RUF001
+            "key_numbers": ["收入增長 12%"],
+        },
+    }
+    assert fake_llm.calls == {"BriefSummary": 1}
+    assert await probe.pending() == {}
+
+
+async def start_brief_summary_schema_violation_fallback(start_scoring, probe, fake_llm):
+    """An answer that doesn't fit the schema stores the highest-weight source's headline, and
+    the Event is still scored."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_TEXTS)
+    fake_llm.error = LLMSchemaViolationError("bad json", category=ErrorCategory.LLM)
+
+    async with start_scoring():
+        await _wait_for(probe.group_created, 5)
+        await probe.add(event_id)
+        await _wait_scored(probe, event_id, 1)
+
+    assert await probe.brief_summary(event_id) == {
+        "version": "v1.0.0",
+        "aggregation_updated_at": "2026-09-08T03:00:00+00:00",
+        "fallback": True,
+        "output": {
+            "summary_short": "騰訊公布季度業績",
+            "summary_full": "騰訊公布季度業績",
+            "key_numbers": [],
+        },
+    }
+    assert fake_llm.calls == {"BriefSummary": 1}
+    assert await probe.pending() == {}
+
+
+@pytest.mark.vertex
+async def start_brief_summary_real_vertex(start_scoring, probe):
+    """The real Vertex AI summarizes E1 within the business limits, in Chinese."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_REAL_TEXTS)
+
+    async with start_scoring(**VERTEX_RETRY_ENV):
+        await _wait_for(probe.group_created, 5)
+        await probe.add(event_id)
+
+        async def summarized() -> bool:
+            return await probe.brief_summary(event_id) is not None and not await probe.pending()
+
+        await _wait_for(summarized, VERTEX_RETRY_WAIT_S)
+
+    brief_summary = await probe.brief_summary(event_id)
+    assert brief_summary is not None
+    assert set(brief_summary) == {"version", "aggregation_updated_at", "fallback", "output"}
+    assert brief_summary["version"] == "v1.0.0"
+    assert brief_summary["aggregation_updated_at"] == "2026-09-08T03:00:00+00:00"
+    assert brief_summary["fallback"] is False
+    output = brief_summary["output"]
+    assert set(output) == {"summary_short", "summary_full", "key_numbers"}
+    assert 0 < len(output["summary_short"]) <= 30
+    assert 0 < len(output["summary_full"]) <= 150
+    assert len(output["key_numbers"]) <= 3
+    assert _has_cjk(output["summary_short"])
+    assert _has_cjk(output["summary_full"])
+    assert await probe.pending() == {}
+
+
+@pytest.mark.vertex
+async def start_brief_summary_llm_failure_left_pending(start_scoring, probe):
+    """A failed Vertex AI call stores nothing and leaves the message pending; the next message
+    is still handled."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_REAL_TEXTS)
+
+    async with start_scoring(VERTEX_AI_PROJECT=INACCESSIBLE_VERTEX_PROJECT):
+        await _wait_for(probe.group_created, 5)
+        failing_id = await probe.add(event_id)
+        await probe.add(uuid.uuid4())  # a missing Event: ACKed without an LLM call
+
+        async def only_failing_pending() -> bool:
+            return await probe.delivered() == 2 and await probe.pending() == {failing_id: 1}
+
+        await _wait_for(only_failing_pending, VERTEX_WAIT_S)
+
+    assert await probe.brief_summary(event_id) is None
+    assert await probe.scores(event_id) == []
+    assert await probe.scored() == []
