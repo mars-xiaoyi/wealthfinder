@@ -582,8 +582,8 @@ This document does not introduce new design — every ticket below implements so
 - `app/main.py`: `create_admin_client()` (§16).
 **Acceptance criteria** (per impl.md §9.2, §13.5):
 - A warm `source:config` is served with a single `HMGET`, without calling Admin.
-- A cold key — or one that expires between calls — returns nothing from `HMGET`, so Admin is called once, every source is cached with `SOURCE_CONFIG_TTL_S`, and the requested weights are served; it never returns an empty result while Admin is reachable.
-- Admin failing (`ServiceUnavailableError`) or returning an empty list falls back to P1/P2/P3 tier weights, caches nothing, and (empty list) logs `source_config_empty_from_admin`; an unrecognised `source_name` weighs 0.0.
+- A cold key — or one that expires between calls — returns nothing from `HMGET`, so Admin is called once, its whole answer replaces `source:config` with `SOURCE_CONFIG_TTL_S` (a source Admin dropped doesn't linger), and the requested weights are served; it never returns an empty result while Admin is reachable.
+- Admin failing (`ServiceUnavailableError`) or returning an empty list falls back to P1/P2/P3 tier weights, caches nothing, and (empty list) logs WARNING `Event Source Config: Admin returned no active sources`; an unrecognised `source_name` weighs 0.0.
 - Any other exception (e.g. a malformed response) propagates rather than being treated as an Admin outage.
 - `count_active_sources()` never calls Admin: `HLEN` when warm, `TOTAL_ACTIVE_SOURCES_DEFAULT` when cold.
 - A state-Redis failure raises `ServiceUnavailableError` from `get_source_weights()` and `count_active_sources()` — no fallback weights, no Admin call — so the message is left un-ACKed and retried (impl.md §13.6).

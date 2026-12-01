@@ -4722,7 +4722,6 @@ Two independent functions: `source_weights` is scoped to this Event's sources, `
 
 ```python
 _SOURCE_CONFIG_KEY = "source:config"
-_REDIS_UNREACHABLE = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)
 _DEFAULT_TIER_WEIGHTS = {"P1": 9.0, "P2": 6.0, "P3": 4.0}   # fallback only — see below
 
 _SOURCE_TIER = {
@@ -4735,7 +4734,7 @@ async def get_source_weights(config: ScoringConfig, source_names: list[str]) -> 
     """
     system-design.md §1.5's refresh-on-miss flow: HMGET source:config first; if none of the
     requested names came back — a cold key, or one that expired since the last read — call
-    AdminClient.fetch_sources(), write the result with TTL=SOURCE_CONFIG_TTL_S, and serve from
+    AdminClient.fetch_sources(), replace source:config with the result, TTL=SOURCE_CONFIG_TTL_S, and serve from
     it. Reading first (no separate EXISTS) means a key expiring mid-call can't yield an empty
     result that silently scores every source 0.0. If Admin fails — or returns no sources, which
     can't be cached (Redis rejects an empty HSET) and isn't a usable config anyway — fall back to
@@ -4756,18 +4755,12 @@ async def get_source_weights(config: ScoringConfig, source_names: list[str]) -> 
         logger.log(exc.log_level, exc.dev_message, exc_info=exc)
         return _get_fallback_weights(source_names)
     if not sources:
-        logger.warning("source_config_empty_from_admin")
+        logger.warning("Event Source Config: Admin returned no active sources")
         return _get_fallback_weights(source_names)
 
-    fetched = {source.source_name: source.authority_weight for source in sources}
-
-    def queue_write(pipe):
-        pipe.hset(_SOURCE_CONFIG_KEY, mapping={name: str(weight) for name, weight in fetched.items()})
-        pipe.expire(_SOURCE_CONFIG_KEY, config.source_config_ttl_s)
-
-    with _translated_redis_errors():
-        await state_client.multi_exec(queue_write)   # §6.2 — never a key without its TTL
-    return {name: fetched[name] for name in source_names if name in fetched}
+    admin_weights = {source.source_name: source.authority_weight for source in sources}
+    await _cache_source_weights(admin_weights, config.source_config_ttl_s)
+    return {name: admin_weights[name] for name in source_names if name in admin_weights}
 
 async def count_active_sources(config: ScoringConfig) -> int:
     """
@@ -4778,6 +4771,14 @@ async def count_active_sources(config: ScoringConfig) -> int:
     with _translated_redis_errors():
         count = await get_redis_state_client().hlen(_SOURCE_CONFIG_KEY)   # 0 on a missing key
     return count if count > 0 else config.total_active_sources_default
+
+async def _cache_source_weights(weights: dict[str, float], ttl_s: int) -> None:
+    def queue_replace(pipe):
+        pipe.delete(_SOURCE_CONFIG_KEY)   # a refresh replaces the hash: a source Admin dropped doesn't linger
+        pipe.hset(_SOURCE_CONFIG_KEY, mapping={name: str(weight) for name, weight in weights.items()})
+        pipe.expire(_SOURCE_CONFIG_KEY, ttl_s)
+    with _translated_redis_errors():
+        await get_redis_state_client().multi_exec(queue_replace)   # §6.2 — one transaction: readers see the old hash or the new one, never a key without its TTL
 
 def _get_fallback_weights(source_names: list[str]) -> dict[str, float]:
     weights = {}
@@ -4790,7 +4791,7 @@ def _get_fallback_weights(source_names: list[str]) -> dict[str, float]:
 def _translated_redis_errors() -> Iterator[None]:
     try:
         yield
-    except _REDIS_UNREACHABLE as exc:
+    except REDIS_UNREACHABLE as exc:   # app/redis/errors.py — shared by every module that catches an unreachable Redis
         raise ServiceUnavailableError(f"Redis state connection error: {exc!r}", category=ErrorCategory.REDIS) from exc
 ```
 
