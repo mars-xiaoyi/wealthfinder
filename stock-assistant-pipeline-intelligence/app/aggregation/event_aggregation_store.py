@@ -89,7 +89,10 @@ _event_aggregation_store: EventAggregationStore | None = None
 
 
 def get_event_aggregation_store() -> EventAggregationStore:
-    """Return the process's one EventAggregationStore instance."""
+    """
+    Return the process's one EventAggregationStore instance.
+    Error raised when called before create_event_aggregation_store() has run.
+    """
     if _event_aggregation_store is None:
         raise ServiceUnavailableError(
             "event aggregation store is not initialized", category=ErrorCategory.AGGREGATION

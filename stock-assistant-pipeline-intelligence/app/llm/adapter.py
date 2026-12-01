@@ -48,8 +48,7 @@ class LLMAdapter(ABC):
     ) -> StructuredLLMResponse[T]:
         """
         Make one LLM call whose response is constrained to output_schema.
-        Raises LLMRateLimitError, LLMProviderError, LLMRequestError, LLMAuthenticationError or
-        LLMSchemaViolationError.
+        Error raised when the call fails or the response doesn't fit output_schema.
         """
 
     @abstractmethod

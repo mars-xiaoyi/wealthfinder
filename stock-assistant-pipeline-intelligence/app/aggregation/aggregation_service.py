@@ -53,7 +53,6 @@ class AggregationService:
         Merge the EntityEvent into its group's active Event, in the order its group's
         EntityEvents arrive. on_success is awaited once the outcome is final; on_failure is
         called if the merge fails.
-        Raises ServiceUnavailableError or DatabaseError.
         """
         entity_event = await self._entity_event_repo.fetch_entity_event(entity_event_id)
         if entity_event is None:
@@ -73,7 +72,6 @@ class AggregationService:
         """
         Persist every active Event whose merge state changed since this process last flushed
         it, and announce each newly persisted version on stream:event_aggregated.
-        Raises ServiceUnavailableError or DatabaseError.
         """
         active_events = await self._event_store.scan_all()
         changed = [
@@ -223,7 +221,10 @@ _aggregation_service: AggregationService | None = None
 
 
 def get_aggregation_service() -> AggregationService:
-    """Return the process's one AggregationService instance."""
+    """
+    Return the process's one AggregationService instance.
+    Error raised when called before create_aggregation_service() has run.
+    """
     if _aggregation_service is None:
         raise ServiceUnavailableError(
             "aggregation service is not initialized", category=ErrorCategory.AGGREGATION

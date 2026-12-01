@@ -14,7 +14,8 @@ def merge_or_create(active_event: Event | None, entity_event: EntityEvent) -> Ev
     """
     Return the group's active Event after the entity_event arrives: active_event extended by
     it when it falls inside the sliding window and the Event's maximum timespan, otherwise a
-    new Event started from it.
+    new Event started from it. Error raised when active_event is not a group's active Event, or
+    entity_event is not stored.
     """
     if active_event is not None and not active_event.is_active_event():
         raise SAPIError(

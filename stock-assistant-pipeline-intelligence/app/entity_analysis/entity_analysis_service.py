@@ -31,10 +31,7 @@ class EntityAnalysisService:
         and return the stored ones. Returns an empty list if it names none, if SADI has no
         article with this id, or if the article's EntityEvents were already stored, in which
         case they are announced again.
-        Raises the analysis' own LLMError subclass (e.g. LLMRateLimitError) if it failed,
-        ServiceUnavailableError or ParseError if the article could not be fetched, or
-        ServiceUnavailableError or DatabaseError if the EntityEvents could not be read or
-        stored.
+        Error raised when the article's analysis fails.
         """
         article = await self._news_client.fetch_cleaned_news(cleaned_id)
         if article is None:
@@ -106,7 +103,7 @@ _entity_analysis_service: EntityAnalysisService | None = None
 def get_entity_analysis_service() -> EntityAnalysisService:
     """
     Return the process's one EntityAnalysisService instance.
-    Raises ServiceUnavailableError if called before create_entity_analysis_service() has run.
+    Error raised when called before create_entity_analysis_service() has run.
     """
     if _entity_analysis_service is None:
         raise ServiceUnavailableError(

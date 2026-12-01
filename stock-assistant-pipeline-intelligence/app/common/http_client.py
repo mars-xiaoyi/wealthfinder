@@ -13,7 +13,7 @@ _http_client: httpx.AsyncClient | None = None
 def get_http_client() -> httpx.AsyncClient:
     """
     Return the process's one shared httpx.AsyncClient for outbound REST calls.
-    Raises ServiceUnavailableError if called before create_http_client() has run.
+    Error raised when called before create_http_client() has run.
     """
     if _http_client is None:
         raise ServiceUnavailableError(
@@ -33,10 +33,9 @@ def create_http_client(timeout_s: int) -> httpx.AsyncClient:
 def translate_client_errors[**P, R](
     *, upstream: str, category: ErrorCategory
 ) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Awaitable[R]]]:
-    """Decorate an async client method that calls the upstream service named upstream, so its
-    failures are raised as SAPI errors: an httpx.HTTPError (a network failure, a timeout, an
-    error status) as an unavailable-upstream ServiceUnavailableError, and a pydantic
-    ValidationError (a response without the expected shape) as a ParseError."""
+    """Decorate an async client method that calls the upstream service named upstream. Error
+    raised when the call fails: a network failure, a timeout or an error status as an
+    unavailable upstream, and a response without the expected shape as a parse error."""
 
     def decorator(func: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
         @functools.wraps(func)

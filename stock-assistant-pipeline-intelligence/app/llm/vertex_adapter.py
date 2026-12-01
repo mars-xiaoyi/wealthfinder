@@ -42,9 +42,7 @@ class VertexAIAdapter(LLMAdapter):
     ) -> StructuredLLMResponse[T]:
         """
         Make one Gemini call whose response is constrained to output_schema.
-        Raises LLMRateLimitError, LLMAuthenticationError, LLMRequestError or LLMProviderError if
-        the call fails, or LLMSchemaViolationError if the response does not parse into
-        output_schema.
+        Error raised when the call fails or the response doesn't fit output_schema.
         """
         config = types.GenerateContentConfig(
             system_instruction=[m.content for m in messages if m.role is Role.SYSTEM],
@@ -107,7 +105,7 @@ _llm_adapter: LLMAdapter | None = None
 def get_llm_adapter() -> LLMAdapter:
     """
     Return the process's one LLMAdapter instance.
-    Raises ServiceUnavailableError if called before create_llm_adapter() has run.
+    Error raised when called before create_llm_adapter() has run.
     """
     if _llm_adapter is None:
         raise ServiceUnavailableError("LLM adapter is not initialized", category=ErrorCategory.LLM)

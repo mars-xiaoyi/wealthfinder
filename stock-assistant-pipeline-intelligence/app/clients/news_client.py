@@ -31,11 +31,7 @@ class NewsClient:
 
     @translate_client_errors(upstream="SADI", category=ErrorCategory.NEWS_CLIENT)
     async def fetch_cleaned_news(self, cleaned_id: UUID) -> CleanedNews | None:
-        """
-        Fetch one cleaned article from SADI. Returns None if SADI has no article with this id.
-        Raises ServiceUnavailableError if SADI is unreachable or answers with any other error
-        status, or ParseError if a successful response does not have the expected shape.
-        """
+        """Fetch one cleaned article from SADI. Returns None if SADI has no article with this id."""
         response = await self._http_client.get(f"{self._base_url}/v1/cleaned_news/{cleaned_id}")
         if response.status_code == HTTPStatus.NOT_FOUND:
             return None
@@ -49,7 +45,7 @@ _news_client: NewsClient | None = None
 def get_news_client() -> NewsClient:
     """
     Return the process's one NewsClient instance.
-    Raises ServiceUnavailableError if called before create_news_client() has run.
+    Error raised when called before create_news_client() has run.
     """
     if _news_client is None:
         raise ServiceUnavailableError(

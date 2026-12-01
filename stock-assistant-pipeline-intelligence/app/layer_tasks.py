@@ -23,7 +23,10 @@ def register_layer_tasks(tasks: dict[Layer, asyncio.Task[None]]) -> None:
 
 
 def get_layer_tasks() -> dict[Layer, asyncio.Task[None]]:
-    """Return the registered layer Tasks, keyed by layer."""
+    """
+    Return the registered layer Tasks, keyed by layer.
+    Error raised when called before register_layer_tasks() has run.
+    """
     if _layer_tasks is None:
         raise ServiceUnavailableError(
             "layer tasks are not registered", category=ErrorCategory.COMMON
