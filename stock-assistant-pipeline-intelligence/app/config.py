@@ -88,6 +88,8 @@ class ScoringConfig:
     batch_timeout_ms: int  # env: SCORING_BATCH_TIMEOUT_MS (default 5000)
     max_retry: int  # env: SCORING_MAX_RETRY (default 3)
     consumer_name: str  # env: HOSTNAME (default sapi-scoring-1), unique per pod
+    source_config_ttl_s: int  # env: SOURCE_CONFIG_TTL_S (default 3600)
+    admin_api_url: str  # env: MWP_ADMIN_API_URL (default http://localhost:8080), without "/v1"
     total_active_sources_default: int  # env: TOTAL_ACTIVE_SOURCES_DEFAULT (default 4)
     event_type_score: list[EventTypeScore]  # one entry per EventTypeEnum member
 
@@ -186,6 +188,8 @@ def load_config() -> AppConfig:
             batch_timeout_ms=int(os.environ.get("SCORING_BATCH_TIMEOUT_MS", "5000")),
             max_retry=int(os.environ.get("SCORING_MAX_RETRY", "3")),
             consumer_name=os.environ.get("HOSTNAME", "sapi-scoring-1"),
+            source_config_ttl_s=int(os.environ.get("SOURCE_CONFIG_TTL_S", "3600")),
+            admin_api_url=os.environ.get("MWP_ADMIN_API_URL", "http://localhost:8080"),
             total_active_sources_default=int(os.environ.get("TOTAL_ACTIVE_SOURCES_DEFAULT", "4")),
             event_type_score=[
                 EventTypeScore(event_type=event_type, score=float(os.environ.get(env, default)))

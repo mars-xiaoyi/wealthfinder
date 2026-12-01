@@ -87,7 +87,7 @@ class ScoringService:
             event_id
         )
         source_weights = await get_source_weights(
-            [source.source_name for source in event.source_list]
+            self._config, [source.source_name for source in event.source_list]
         )
         brief_task = asyncio.create_task(
             BriefSummarySkill(

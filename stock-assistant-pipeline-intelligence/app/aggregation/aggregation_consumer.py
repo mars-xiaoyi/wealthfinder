@@ -2,12 +2,11 @@ import asyncio
 import time
 from uuid import UUID
 
-import redis.exceptions
-
 from app.aggregation.aggregation_service import get_aggregation_service
 from app.common.errors import SAPIError
 from app.config import AggregationConfig, DatabaseConfig, RedisConfig
 from app.logger import get_logger
+from app.redis.errors import REDIS_UNREACHABLE
 from app.redis.stream_client import (
     DeadLetterReason,
     ReclaimedMessage,
@@ -17,8 +16,6 @@ from app.redis.stream_client import (
 from app.redis.stream_enum import AggregationDeadLetterStream, EntityEventCompletedStream
 
 logger = get_logger(__name__)
-
-_REDIS_UNREACHABLE = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)
 
 
 def _get_valid_entity_event_id(message: StreamMessage) -> UUID | None:
@@ -76,7 +73,7 @@ class AggregationConsumer:
                 # One at a time, so each group's EntityEvents are queued in stream order.
                 for message in messages:
                     await self._route(message)
-            except _REDIS_UNREACHABLE:
+            except REDIS_UNREACHABLE:
                 # Any unrouted rest of the batch stays pending, un-ACKed.
                 logger.warning(
                     "aggregation_redis_stream_unreachable",
@@ -105,7 +102,7 @@ class AggregationConsumer:
                 # One at a time, so each group's EntityEvents are queued in claim order.
                 for message in messages:
                     await self._route(message)
-            except _REDIS_UNREACHABLE:
+            except REDIS_UNREACHABLE:
                 logger.warning(
                     "aggregation_redis_stream_unreachable",
                     retry_in_s=self._claim_timeout_ms / 1000,
@@ -158,7 +155,7 @@ class AggregationConsumer:
                 return
             self._enqueued.add(entity_event_id)
             await self._route_one(entity_event_id, message.id)
-        except _REDIS_UNREACHABLE:
+        except REDIS_UNREACHABLE:
             raise
         except Exception:
             logger.warning(
@@ -189,7 +186,7 @@ class AggregationConsumer:
             # would make every redelivery skip as in flight.
             self._enqueued.discard(entity_event_id)
             raise
-        except _REDIS_UNREACHABLE:
+        except REDIS_UNREACHABLE:
             self._enqueued.discard(entity_event_id)
             raise
         except SAPIError as exc:

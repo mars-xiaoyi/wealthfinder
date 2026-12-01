@@ -70,6 +70,8 @@ CONFIG = AppConfig(
         batch_timeout_ms=5000,
         max_retry=3,
         consumer_name="sapi-scoring-1",
+        source_config_ttl_s=60,
+        admin_api_url="http://admin:8080",
         total_active_sources_default=4,
         event_type_score=[],
     ),
@@ -103,6 +105,7 @@ def infra():
     refresh = AsyncMock(return_value=2800)
     create_llm = MagicMock(return_value=llm_adapter)
     create_news = MagicMock()
+    create_admin = MagicMock()
     create_repository = MagicMock()
     create_event_repository = MagicMock()
     create_event_score_repository = MagicMock()
@@ -140,6 +143,7 @@ def infra():
     calls.attach_mock(refresh, "refresh_hk_stock_list")
     calls.attach_mock(create_llm, "create_llm_adapter")
     calls.attach_mock(create_news, "create_news_client")
+    calls.attach_mock(create_admin, "create_admin_client")
     calls.attach_mock(create_repository, "create_entity_event_repository")
     calls.attach_mock(create_event_repository, "create_event_repository")
     calls.attach_mock(create_event_score_repository, "create_event_score_repository")
@@ -160,6 +164,7 @@ def infra():
         mock.patch.object(main_module, "refresh_hk_stock_list", refresh),
         mock.patch.object(main_module, "create_llm_adapter", create_llm),
         mock.patch.object(main_module, "create_news_client", create_news),
+        mock.patch.object(main_module, "create_admin_client", create_admin),
         mock.patch.object(main_module, "create_entity_event_repository", create_repository),
         mock.patch.object(main_module, "create_event_repository", create_event_repository),
         mock.patch.object(
@@ -188,6 +193,7 @@ STARTUP_CALLS = [
     "create_http_client",
     "create_llm_adapter",
     "create_news_client",
+    "create_admin_client",
     "create_entity_event_repository",
     "create_event_repository",
     "create_event_score_repository",
@@ -230,6 +236,9 @@ async def lifespan(infra):
         infra.create_llm_adapter.assert_called_once_with(CONFIG.llm)
         infra.create_news_client.assert_called_once_with(
             infra.create_http_client.return_value, CONFIG.entity_analysis.sadi_api_url
+        )
+        infra.create_admin_client.assert_called_once_with(
+            infra.create_http_client.return_value, CONFIG.scoring.admin_api_url
         )
         infra.create_entity_event_repository.assert_called_once_with()
         infra.create_event_repository.assert_called_once_with()

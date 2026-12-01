@@ -68,12 +68,13 @@ _ADDITIONAL_OUTCOME = {
 
 class ScoringProbe:
     """The test's own view of SAPI's storage: Events seeded as Aggregation writes them,
-    stream:event_aggregated messages in, pending messages out. Database queries use a fresh
-    connection each, so they survive a Postgres restart."""
+    stream:event_aggregated messages in, pending messages out, the cached source configuration.
+    Database queries use a fresh connection each, so they survive a Postgres restart."""
 
-    def __init__(self, infra: Infra, stream: redis.asyncio.Redis):
+    def __init__(self, infra: Infra, stream: redis.asyncio.Redis, state: redis.asyncio.Redis):
         self._database_url = infra.env()["DATABASE_URL"]
         self._stream = stream
+        self._state = state
 
     async def seed(
         self,
@@ -264,9 +265,20 @@ class ScoringProbe:
             return False
         return [group["name"] for group in groups] == ["sapi-scoring"]
 
+    async def source_config(self) -> dict[str, str]:
+        """Every field of source:config; empty if the key does not exist."""
+        fields: dict[str, str] = await self._state.hgetall("source:config")
+        return fields
+
+    async def source_config_ttl(self) -> int:
+        """source:config's remaining TTL in seconds; -2 if the key does not exist."""
+        ttl: int = await self._state.ttl("source:config")
+        return ttl
+
     async def reconnect(self) -> None:
         """Drop the probe's Redis connections, e.g. after a Redis restart."""
         await self._stream.connection_pool.disconnect()
+        await self._state.connection_pool.disconnect()
 
 
 @pytest.fixture
@@ -274,11 +286,16 @@ async def probe(infra: Infra) -> AsyncIterator[ScoringProbe]:
     stream = redis.asyncio.Redis.from_url(
         f"redis://127.0.0.1:{infra.redis_stream.port}/0", decode_responses=True
     )
+    state = redis.asyncio.Redis.from_url(
+        f"redis://127.0.0.1:{infra.redis_state.port}/0", decode_responses=True
+    )
     await stream.flushall()
-    scoring_probe = ScoringProbe(infra, stream)
+    await state.flushall()
+    scoring_probe = ScoringProbe(infra, stream, state)
     await scoring_probe.truncate()
     yield scoring_probe
     await stream.aclose()
+    await state.aclose()
 
 
 SUMMARY = BriefSummary(
@@ -812,3 +829,172 @@ async def start_brief_summary_llm_failure_left_pending(start_scoring, probe):
     assert await probe.brief_summary(event_id) is None
     assert await probe.scores(event_id) == []
     assert await probe.scored() == []
+
+
+# Source weights from Admin. Admin's success answer gives E1 authority 8.0 (HKEX), strength
+# (0.8 * 8 + 0.4 * 7) / 15 * 10 = 6.133333 and heat 2 of 5 sources = 4.0, so base 6.02.
+ADMIN_ENV = {"SOURCE_CONFIG_TTL_S": "60", "HTTP_TIMEOUT_S": "1"}
+ADMIN_SOURCE_CONFIG = {
+    "HKEX": "8.0",
+    "MINGPAO": "7.0",
+    "AASTOCKS": "6.0",
+    "YAHOO_HK": "6.0",
+    "NEWSRC": "5.0",
+}
+E1_ADMIN_RULE_SCORE = {
+    "event_type_score": pytest.approx(9.0, abs=1e-6),
+    "source_authority_score": pytest.approx(8.0, abs=1e-6),
+    "sentiment_strength_score": pytest.approx(6.133333, abs=1e-6),
+    "source_heat_score": pytest.approx(4.0, abs=1e-6),
+}
+
+
+def _rule_score_output(row: asyncpg.Record) -> dict[str, float]:
+    output: dict[str, float] = json.loads(row["rule_score_detail"])["output"]
+    return output
+
+
+async def start_source_weights_cold_key_fetched_from_admin(start_scoring, probe, stub_admin):
+    """With nothing cached, Admin's weights score the Event, and its whole answer is cached for
+    SOURCE_CONFIG_TTL_S."""
+    event_id = await probe.seed(E1_CONSTITUENTS)
+
+    async with start_scoring(**ADMIN_ENV, MWP_ADMIN_API_URL=stub_admin.url):
+        await _wait_for(probe.group_created, 5)
+        await probe.add(event_id)
+        row = await _wait_scored(probe, event_id, 1)
+
+        assert _rule_score_output(row) == E1_ADMIN_RULE_SCORE
+        assert row["base_rule_score"] == pytest.approx(6.02, abs=1e-6)
+        assert await probe.source_config() == ADMIN_SOURCE_CONFIG
+        assert 50 < await probe.source_config_ttl() <= 60
+        assert stub_admin.requests == 1
+        assert await probe.pending() == {}
+
+
+async def start_source_weights_warm_key_no_admin_call(start_scoring, probe, stub_admin):
+    """Once cached, the weights are served without calling Admin again."""
+    first_id = await probe.seed(E1_CONSTITUENTS)
+    second_id = await probe.seed(E1_CONSTITUENTS)
+
+    async with start_scoring(**ADMIN_ENV, MWP_ADMIN_API_URL=stub_admin.url):
+        await _wait_for(probe.group_created, 5)
+        await probe.add(first_id)
+        first = await _wait_scored(probe, first_id, 1)
+        await probe.add(second_id)
+        second = await _wait_scored(probe, second_id, 2)
+
+    assert _rule_score_output(second) == _rule_score_output(first) == E1_ADMIN_RULE_SCORE
+    assert stub_admin.requests == 1
+
+
+async def start_source_weights_expired_key_refreshed(start_scoring, probe, stub_admin):
+    """A configuration that expired between two Events is fetched again, never served as empty
+    weights."""
+    first_id = await probe.seed(E1_CONSTITUENTS)
+    second_id = await probe.seed(E1_CONSTITUENTS)
+
+    async with start_scoring(
+        **{**ADMIN_ENV, "SOURCE_CONFIG_TTL_S": "2"}, MWP_ADMIN_API_URL=stub_admin.url
+    ):
+        await _wait_for(probe.group_created, 5)
+        await probe.add(first_id)
+        await _wait_scored(probe, first_id, 1)
+
+        async def expired() -> bool:
+            return await probe.source_config() == {}
+
+        await _wait_for(expired, 5)
+        await probe.add(second_id)
+        second = await _wait_scored(probe, second_id, 2)
+
+    assert _rule_score_output(second) == E1_ADMIN_RULE_SCORE
+    assert stub_admin.requests == 2
+
+
+@pytest.mark.parametrize("admin", ["error", "empty", "refused", "unresponsive"])
+async def start_source_weights_admin_unavailable_tier_fallback(
+    start_scoring, probe, stub_admin, black_hole_url, admin
+):
+    """Without a usable answer from Admin, the Event is scored with the tier weights (HKEX 9.0,
+    MINGPAO 6.0) and TOTAL_ACTIVE_SOURCES_DEFAULT, nothing is cached, and the message is ACKed."""
+    event_id = await probe.seed(E1_CONSTITUENTS)
+    urls = {"error": stub_admin.url, "empty": stub_admin.url, "refused": REFUSED_URL}
+    stub_admin.mode = admin if admin in ("error", "empty") else "success"
+
+    async with start_scoring(**ADMIN_ENV, MWP_ADMIN_API_URL=urls.get(admin, black_hole_url)):
+        await _wait_for(probe.group_created, 5)
+        await probe.add(event_id)
+        row = await _wait_scored(probe, event_id, 1)
+
+    assert _rule_score_output(row) == {
+        "event_type_score": pytest.approx(9.0, abs=1e-6),
+        "source_authority_score": pytest.approx(9.0, abs=1e-6),
+        "sentiment_strength_score": pytest.approx(6.4, abs=1e-6),
+        "source_heat_score": pytest.approx(5.0, abs=1e-6),
+    }
+    assert await probe.source_config() == {}
+    assert await probe.pending() == {}
+
+
+async def start_source_weights_state_redis_down_left_pending(
+    start_scoring, probe, stub_admin, infra
+):
+    """With the state Redis down, an Event is neither scored with fallback weights nor sent to
+    Admin: its message is left pending. Once the state Redis is back, the next Event is scored
+    without a restart."""
+    warm_id = await probe.seed(E1_CONSTITUENTS)
+    failed_event_id = await probe.seed(E1_CONSTITUENTS)
+    event_id = await probe.seed(E1_CONSTITUENTS)
+
+    async with start_scoring(**ADMIN_ENV, MWP_ADMIN_API_URL=stub_admin.url):
+        await _wait_for(probe.group_created, 5)
+        await probe.add(warm_id)
+        await _wait_scored(probe, warm_id, 1)
+        infra.redis_state.stop()
+        failed_id = await probe.add(failed_event_id)
+        await asyncio.sleep(3)
+
+        assert await probe.scores(failed_event_id) == []
+        assert await probe.pending() == {failed_id: 1}
+        assert stub_admin.requests == 1
+
+        infra.redis_state.restore()
+        await probe.reconnect()
+        await probe.add(event_id)
+
+        async def scored_beside_failed() -> bool:
+            return len(await probe.scored()) == 2 and await probe.pending() == {failed_id: 1}
+
+        await _wait_for(scored_beside_failed, 10)
+
+    [row] = await probe.scores(event_id)
+    assert _rule_score_output(row) == E1_ADMIN_RULE_SCORE
+    assert await probe.scores(failed_event_id) == []
+
+
+async def start_source_weights_refresh_replaces_config(start_scoring, probe, stub_admin):
+    """A refresh replaces the cached configuration with Admin's new answer: a source Admin no
+    longer lists is gone, and the new one is served."""
+    warm_id = await probe.seed(E1_CONSTITUENTS)
+    event_id = await probe.seed([("OTHERSRC", "POSITIVE", 0.8)] * 2)
+
+    async with start_scoring(**ADMIN_ENV, MWP_ADMIN_API_URL=stub_admin.url):
+        await _wait_for(probe.group_created, 5)
+        await probe.add(warm_id)
+        await _wait_scored(probe, warm_id, 1)
+        stub_admin.mode = "reduced"
+        await probe.add(event_id)
+        row = await _wait_scored(probe, event_id, 2)
+
+        assert await probe.source_config() == {
+            "HKEX": "8.0",
+            "MINGPAO": "7.0",
+            "AASTOCKS": "6.0",
+            "YAHOO_HK": "6.0",
+            "OTHERSRC": "5.5",
+        }
+        assert 50 < await probe.source_config_ttl() <= 60
+    assert _rule_score_output(row)["source_authority_score"] == pytest.approx(5.5, abs=1e-6)
+    assert stub_admin.requests == 2
+    assert await probe.pending() == {}

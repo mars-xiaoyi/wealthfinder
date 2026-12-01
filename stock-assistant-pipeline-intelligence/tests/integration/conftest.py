@@ -61,6 +61,8 @@ OPTIONAL_ENV = (
     "SCORING_BATCH_SIZE",
     "SCORING_BATCH_TIMEOUT_MS",
     "SCORING_MAX_RETRY",
+    "SOURCE_CONFIG_TTL_S",
+    "MWP_ADMIN_API_URL",
 )
 # A project id for cases that never call Vertex AI; nothing is sent to it.
 PLACEHOLDER_VERTEX_PROJECT = "sapi-integration-test"
@@ -253,12 +255,14 @@ def app_env(infra: Infra, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Point app/config.py at the containers, and leave every container running after the test.
 
     Each test also starts with no HK Stock List registered, as a fresh process does; HKEX itself
-    is real unless a test points the URLs elsewhere (hkex_urls).
+    is real unless a test points the URLs elsewhere (hkex_urls). Admin doesn't exist yet, so it
+    refuses connections unless a test points MWP_ADMIN_API_URL at stub_admin.
     """
     for key in OPTIONAL_ENV:
         monkeypatch.delenv(key, raising=False)
     for key, value in infra.env().items():
         monkeypatch.setenv(key, value)
+    monkeypatch.setenv("MWP_ADMIN_API_URL", REFUSED_URL)
     monkeypatch.setattr(hk_stock_list, "_hk_stock_list_cache", None)
     yield
     infra.restore_all()
@@ -419,6 +423,105 @@ def stub_sadi() -> Iterator[StubSADI]:
     stub = StubSADI()
     yield stub
     stub.stop()
+
+
+# Admin's GET /v1/sources answer per StubAdmin mode: (status, sources).
+_ADMIN_SOURCES = {
+    "success": [
+        ("HKEX", 8.0),
+        ("MINGPAO", 7.0),
+        ("AASTOCKS", 6.0),
+        ("YAHOO_HK", 6.0),
+        ("NEWSRC", 5.0),
+    ],
+    "reduced": [
+        ("HKEX", 8.0),
+        ("MINGPAO", 7.0),
+        ("AASTOCKS", 6.0),
+        ("YAHOO_HK", 6.0),
+        ("OTHERSRC", 5.5),
+    ],
+    "empty": [],
+}
+
+
+class _AdminServer(http.server.ThreadingHTTPServer):
+    stub: "StubAdmin"
+
+
+class _AdminHandler(http.server.BaseHTTPRequestHandler):
+    server: _AdminServer
+
+    def do_GET(self) -> None:
+        stub = self.server.stub
+        stub.requests += 1
+        if stub.mode == "error":
+            status = 500
+            payload: dict[str, object] = {
+                "error_code": "COMMON-5001",
+                "message": "Service unavailable",
+                "detail": {},
+            }
+        else:
+            status = 200
+            payload = {
+                "sources": [
+                    {
+                        "source_id": str(uuid.uuid4()),
+                        "source_name": source_name,
+                        "authority_weight": weight,
+                        "is_active": True,
+                        "updated_at": "2025-01-15T00:00:00Z",
+                    }
+                    for source_name, weight in _ADMIN_SOURCES[stub.mode]
+                ]
+            }
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+class StubAdmin:
+    """A local HTTP server standing in for Admin's GET /v1/sources. mode picks the answer:
+    "success" (HKEX 8.0, MINGPAO 7.0, AASTOCKS 6.0, YAHOO_HK 6.0, NEWSRC 5.0), "reduced" (the same
+    without NEWSRC, plus OTHERSRC 5.5), "empty" (no sources) or "error" (HTTP 500). requests counts
+    the requests received."""
+
+    def __init__(self) -> None:
+        self.mode = "success"
+        self.requests = 0
+        self._server = _AdminServer(("127.0.0.1", 0), _AdminHandler)
+        self._server.stub = self
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@pytest.fixture
+def stub_admin() -> Iterator[StubAdmin]:
+    stub = StubAdmin()
+    yield stub
+    stub.stop()
+
+
+@pytest.fixture
+def black_hole_url() -> Iterator[str]:
+    """The URL of a listener that accepts connections and never answers."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(16)
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
 
 
 @pytest.fixture

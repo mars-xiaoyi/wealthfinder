@@ -42,6 +42,24 @@ async def hgetall_missing_key(redis_mock):
     assert fields is None
 
 
+async def hmget_success(redis_mock):
+    redis_mock.hmget = AsyncMock(return_value=["9.0", None])
+
+    values = await RedisStateClient(redis_mock).hmget("source:config", ["HKEX", "NEWSRC"])
+
+    assert values == {"HKEX": "9.0", "NEWSRC": None}
+    redis_mock.hmget.assert_awaited_once_with("source:config", ["HKEX", "NEWSRC"])
+
+
+async def hlen_success(redis_mock):
+    redis_mock.hlen = AsyncMock(return_value=4)
+
+    count = await RedisStateClient(redis_mock).hlen("source:config")
+
+    assert count == 4
+    redis_mock.hlen.assert_awaited_once_with("source:config")
+
+
 async def scan_success(redis_mock):
     """Every matching key is returned once, even when SCAN returns it more than once."""
 

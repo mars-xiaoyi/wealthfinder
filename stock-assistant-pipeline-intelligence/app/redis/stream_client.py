@@ -12,10 +12,9 @@ from redis.typing import EncodableT, FieldT
 from app.common.error_categories import ErrorCategory
 from app.common.errors import ServiceUnavailableError
 from app.logger import get_logger
+from app.redis.errors import REDIS_UNREACHABLE
 
 logger = get_logger(__name__)
-
-_REDIS_UNREACHABLE = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)
 
 # The message format of every dead-letter stream.
 _DEAD_LETTER_VERSION: Final = "1"
@@ -59,7 +58,7 @@ class RedisStreamClient:
             try:
                 message_id: str = await self._client.xadd(stream, entry)
                 return message_id
-            except _REDIS_UNREACHABLE as exc:
+            except REDIS_UNREACHABLE as exc:
                 logger.warning(
                     "redis_stream_publish_retrying",
                     stream=stream,

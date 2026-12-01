@@ -1,11 +1,10 @@
 import asyncio
 from uuid import UUID
 
-import redis.exceptions
-
 from app.common.errors import SAPIError
 from app.config import RedisConfig, ScoringConfig
 from app.logger import get_logger
+from app.redis.errors import REDIS_UNREACHABLE
 from app.redis.stream_client import (
     DeadLetterReason,
     ReclaimedMessage,
@@ -16,8 +15,6 @@ from app.redis.stream_enum import EventAggregatedStream, ScoringDeadLetterStream
 from app.scoring.scoring_service import get_scoring_service
 
 logger = get_logger(__name__)
-
-_REDIS_UNREACHABLE = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)
 
 
 def _get_valid_event_id(message: StreamMessage) -> UUID | None:
@@ -65,7 +62,7 @@ class ScoringConsumer:
                 )
                 for message in messages:
                     await self._route(message)
-            except _REDIS_UNREACHABLE:
+            except REDIS_UNREACHABLE:
                 # Any unrouted rest of the batch stays pending, un-ACKed.
                 logger.warning(
                     "scoring_redis_stream_unreachable",
@@ -88,7 +85,7 @@ class ScoringConsumer:
                 )
                 for message in messages:
                     await self._route(message)
-            except _REDIS_UNREACHABLE:
+            except REDIS_UNREACHABLE:
                 logger.warning(
                     "scoring_redis_stream_unreachable",
                     retry_in_s=self._claim_timeout_ms / 1000,
@@ -121,7 +118,7 @@ class ScoringConsumer:
                 await self._process_one(event_id, message.id)
             finally:
                 self._in_process.discard(event_id)
-        except _REDIS_UNREACHABLE:
+        except REDIS_UNREACHABLE:
             raise
         except Exception:
             logger.warning("scoring_message_handling_failed", message_id=message.id, exc_info=True)
@@ -143,7 +140,7 @@ class ScoringConsumer:
             await self._redis_stream.ack(
                 EventAggregatedStream.NAME, EventAggregatedStream.CONSUMER_GROUP, message_id
             )
-        except _REDIS_UNREACHABLE:
+        except REDIS_UNREACHABLE:
             raise
         except SAPIError as exc:
             logger.log(

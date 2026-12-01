@@ -3,8 +3,6 @@ import time
 from collections.abc import Sequence
 from uuid import UUID
 
-import redis.exceptions
-
 from app.common.errors import SAPIError
 from app.common.hk_stock_list import get_hk_stock_list_cache
 from app.config import EntityAnalysisConfig, RedisConfig
@@ -12,6 +10,7 @@ from app.entity_analysis.entity_analysis_service import get_entity_analysis_serv
 from app.entity_analysis.worker_pool import WorkerPool
 from app.llm.errors import LLMRateLimitError
 from app.logger import get_logger
+from app.redis.errors import REDIS_UNREACHABLE
 from app.redis.stream_client import (
     DeadLetterReason,
     ReclaimedMessage,
@@ -21,8 +20,6 @@ from app.redis.stream_client import (
 from app.redis.stream_enum import EntityAnalysisDeadLetterStream, RawNewsCleanedStream
 
 logger = get_logger(__name__)
-
-_REDIS_UNREACHABLE = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)
 
 
 def _get_valid_cleaned_id(message: StreamMessage) -> UUID | None:
@@ -73,7 +70,7 @@ class CleanedNewsConsumer:
                 )
                 if messages:
                     await self._route_batch(messages)
-            except _REDIS_UNREACHABLE:
+            except REDIS_UNREACHABLE:
                 # A message whose ACK failed stays pending, un-ACKed.
                 logger.warning(
                     "entity_analysis_redis_stream_unreachable",
@@ -96,7 +93,7 @@ class CleanedNewsConsumer:
                 )
                 if messages:
                     await self._route_batch(messages)
-            except _REDIS_UNREACHABLE:
+            except REDIS_UNREACHABLE:
                 logger.warning(
                     "entity_analysis_redis_stream_unreachable",
                     retry_in_s=self._claim_timeout_ms / 1000,
@@ -150,7 +147,7 @@ class CleanedNewsConsumer:
                 await self._process_one(cleaned_id, message.id)
             finally:
                 self._processing_cleaned_ids.discard(cleaned_id)
-        except _REDIS_UNREACHABLE:
+        except REDIS_UNREACHABLE:
             raise
         except Exception:
             logger.warning(
@@ -185,7 +182,7 @@ class CleanedNewsConsumer:
             await self._redis_stream.ack(
                 RawNewsCleanedStream.NAME, RawNewsCleanedStream.CONSUMER_GROUP, message_id
             )
-        except _REDIS_UNREACHABLE:
+        except REDIS_UNREACHABLE:
             raise
         except SAPIError as exc:
             if isinstance(exc, LLMRateLimitError):

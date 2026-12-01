@@ -22,6 +22,20 @@ class RedisStateClient:
         fields: dict[str, str] = await response
         return fields or None
 
+    async def hmget(self, key: str, fields: list[str]) -> dict[str, str | None]:
+        """Return the value of each field of the hash at key, None for a field it lacks."""
+        response = self._client.hmget(key, fields)
+        assert inspect.isawaitable(response)
+        values: list[str | None] = await response
+        return dict(zip(fields, values, strict=True))
+
+    async def hlen(self, key: str) -> int:
+        """Return how many fields the hash at key has, 0 if the key does not exist."""
+        response = self._client.hlen(key)
+        assert inspect.isawaitable(response)
+        count: int = await response
+        return count
+
     async def scan(self, pattern: str) -> list[str]:
         """Return every key matching the glob-style pattern, each once."""
         # SCAN may return a key more than once.
