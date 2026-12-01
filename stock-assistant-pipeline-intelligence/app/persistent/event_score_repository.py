@@ -80,7 +80,6 @@ class EventScoreRepository:
         Write the Event's score, replacing any score it already has, unless the stored Event's
         aggregation_updated_at is no longer expected_aggregation_updated_at. Returns the score
         as stored, or None if nothing was written. A re-score keeps the row's score_id.
-        Raises ServiceUnavailableError or DatabaseError.
         """
         values = {
             "event_id": score.event_id,
@@ -123,7 +122,10 @@ _event_score_repository: EventScoreRepository | None = None
 
 
 def get_event_score_repository() -> EventScoreRepository:
-    """Return the process's one EventScoreRepository instance."""
+    """
+    Return the process's one EventScoreRepository instance.
+    Error raised when called before create_event_score_repository() has run.
+    """
     if _event_score_repository is None:
         raise ServiceUnavailableError(
             "event score repository is not initialized", category=ErrorCategory.DB

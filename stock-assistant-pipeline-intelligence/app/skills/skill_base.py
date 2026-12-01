@@ -41,7 +41,7 @@ class SkillBase[I: SkillInput, R: SkillResult](ABC):
         self._llm_errors: list[LlmErrorEntry] = []
 
     async def run(self) -> R:
-        """Run the Skill. A failed LLM call is returned as a failed result, not raised."""
+        """Run the Skill. A failed LLM call is returned as a failed result."""
         try:
             return await self.llm_process()
         except LLMError as err:
@@ -57,7 +57,7 @@ class SkillBase[I: SkillInput, R: SkillResult](ABC):
 
     @abstractmethod
     async def llm_process(self) -> R:
-        """Return the Skill's result. Raises an LLMError if an LLM call fails."""
+        """Return the Skill's result. Error raised when an LLM call fails."""
 
     @abstractmethod
     def build_fail_result(self, err: LLMError) -> R:

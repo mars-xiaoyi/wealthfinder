@@ -158,7 +158,10 @@ _scoring_service: ScoringService | None = None
 
 
 def get_scoring_service() -> ScoringService:
-    """Return the process's one ScoringService instance."""
+    """
+    Return the process's one ScoringService instance.
+    Error raised when called before create_scoring_service() has run.
+    """
     if _scoring_service is None:
         raise ServiceUnavailableError(
             "scoring service is not initialized", category=ErrorCategory.SCORING

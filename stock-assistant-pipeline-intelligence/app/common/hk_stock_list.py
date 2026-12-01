@@ -115,7 +115,7 @@ _hk_stock_list_cache: HKStockListCache | None = None
 def get_hk_stock_list_cache() -> HKStockListCache:
     """
     Return the process's one HKStockListCache instance.
-    Raises ServiceUnavailableError if called before refresh_hk_stock_list() has run.
+    Error raised when called before refresh_hk_stock_list() has run.
     """
     if _hk_stock_list_cache is None:
         raise ServiceUnavailableError(
@@ -335,17 +335,17 @@ def _parse_names(content: bytes) -> dict[str, str]:
 
 
 def _parse_equity_codes(content: bytes) -> set[str]:
-    """Stock codes whose Category is Equity in the List of Securities spreadsheet.
-
-    Columns are located by header name, so a moved column is still found and a renamed one
-    fails. reset_dimensions(): in read-only mode openpyxl trusts the file's recorded sheet
-    size, which HKEX's file understates, and would otherwise stop after a few rows.
-    """
+    """Stock codes whose Category is Equity in the List of Securities spreadsheet. Error raised
+    when no row holds the expected column headers."""
     workbook = openpyxl.load_workbook(io.BytesIO(content), read_only=True)
     try:
         sheet = workbook.worksheets[0]
+        # In read-only mode openpyxl trusts the file's recorded sheet size, which HKEX's file
+        # understates, and would otherwise stop after a few rows.
         sheet.reset_dimensions()
         rows = sheet.iter_rows(values_only=True)
+        # Columns are located by header name, so a moved column is still found and a renamed
+        # one fails.
         for row in rows:
             if _STOCK_CODE_HEADER in row and _CATEGORY_HEADER in row:
                 code_col = row.index(_STOCK_CODE_HEADER)
@@ -393,8 +393,8 @@ def _parse_hk_stock_list(
 
 
 async def _get(http_client: httpx.AsyncClient, url: str) -> httpx.Response:
-    """GET url, retrying when the connection itself fails. Any other httpx error (a timeout, a
-    non-2xx status) is raised at once: retrying a slow HKEX would multiply HTTP_TIMEOUT_S."""
+    """GET url, retrying when the connection itself fails. A timeout or an error status isn't
+    retried: retrying a slow HKEX would multiply HTTP_TIMEOUT_S."""
     for attempt, wait_s in enumerate(_CONNECT_RETRY_WAITS_S, start=1):
         try:
             return await http_client.get(url)
@@ -408,9 +408,8 @@ async def _fetch_and_filter_hk_stock_list(http_client: httpx.AsyncClient) -> dic
     """
     Fetch HKEXnews's bilingual stock lists and the List of Securities, and return
     {native_code: Stock} for equities only.
-    Raises ServiceUnavailableError (COMMON-5002) on any httpx.HTTPError (after retrying a
-    failed connection, see _get()), or ParseError
-    (COMMON-6000) on any failure while parsing a successful response.
+    Error raised when HKEXnews is unreachable or answers with an error status, or a successful
+    response can't be parsed.
     """
     try:
         en_resp = await _get(http_client, _ACTIVESTOCK_EN_URL)
@@ -442,11 +441,10 @@ async def _fetch_and_filter_hk_stock_list(http_client: httpx.AsyncClient) -> dic
 async def refresh_hk_stock_list() -> int:
     """
     Fetch the HK Stock List and load it into the process-wide HKStockListCache: the first
-    call registers the cache, later calls reload it. Returns the
-    number of entries loaded.
-    On any failure, installs an empty HKStockListCache if none is registered yet, then
-    re-raises; an already loaded cache is left untouched. A response with zero equities is a
-    ParseError too.
+    call registers the cache, later calls reload it. Returns the number of entries loaded.
+    On a failure, an empty HKStockListCache is registered if none is yet; an already loaded
+    cache is left untouched. Error raised when the list can't be fetched or parsed, or holds
+    no equities.
     """
     global _hk_stock_list_cache
     try:

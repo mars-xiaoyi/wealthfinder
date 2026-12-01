@@ -154,7 +154,7 @@ class BriefSummarySkill(SkillBase[BriefSummaryInput, BriefSummaryResult]):
 
     async def llm_process(self) -> BriefSummaryResult:
         """Return the Event's summary, or an extractive one when the model's answer doesn't fit
-        the schema. Raises an LLMError."""
+        the schema."""
         try:
             response = await self._adapter.generate_structured(
                 self._messages, BriefSummary, _GENERATION_CONFIG

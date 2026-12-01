@@ -70,7 +70,8 @@ class RedisStreamClient:
 
     async def create_group_if_not_exists(self, stream: str, group: str) -> None:
         """Create the consumer group at the stream's start, creating the stream too if it is
-        absent. A group that already exists is left as it is."""
+        absent. A group that already exists is left as it is. Error raised when the group can't
+        be created."""
         try:
             await self._client.xgroup_create(stream, group, id="0", mkstream=True)
         except redis.exceptions.ResponseError as exc:
@@ -85,7 +86,6 @@ class RedisStreamClient:
         Read new messages as part of a consumer group. Returns as soon as any are available,
         up to count (None means no limit); block_ms bounds the wait only while the stream is
         empty, and an empty list means it elapsed with nothing to read.
-        Raises redis.ConnectionError / redis.TimeoutError if Redis is unreachable.
         """
         response = await self._client.xreadgroup(
             group, consumer, {stream: ">"}, count=count, block=block_ms
@@ -107,7 +107,6 @@ class RedisStreamClient:
         """
         Claim up to count messages that have been pending longer than min_idle_ms, each with its
         delivery count.
-        Raises redis.ConnectionError / redis.TimeoutError if Redis is unreachable.
         """
         _next_start_id, entries, _deleted_ids = await self._client.xautoclaim(
             stream, group, consumer, min_idle_time=min_idle_ms, count=count
@@ -138,10 +137,7 @@ class RedisStreamClient:
         dead_letter_stream: str,
         reason: DeadLetterReason,
     ) -> None:
-        """
-        Move a message of a consumer group to a dead-letter stream.
-        Raises redis.ConnectionError / redis.TimeoutError.
-        """
+        """Move a message of a consumer group to a dead-letter stream."""
         delivery_count = message.delivery_count if isinstance(message, ReclaimedMessage) else 1
         await self.publish(
             dead_letter_stream,
@@ -163,10 +159,7 @@ class RedisStreamClient:
         )
 
     async def ping(self) -> None:
-        """
-        Re-verify connectivity on demand. Raises redis.ConnectionError / redis.TimeoutError
-        untranslated, so the caller can classify the raw signal itself.
-        """
+        """Re-verify connectivity on demand."""
         await self._client.ping()
 
     async def close(self) -> None:
@@ -180,7 +173,7 @@ _redis_stream_client: RedisStreamClient | None = None
 def get_redis_stream_client() -> RedisStreamClient:
     """
     Return the process's one RedisStreamClient instance.
-    Raises ServiceUnavailableError if called before create_stream_client() has run.
+    Error raised when called before create_stream_client() has run.
     """
     if _redis_stream_client is None:
         raise ServiceUnavailableError(
@@ -191,9 +184,8 @@ def get_redis_stream_client() -> RedisStreamClient:
 
 async def create_stream_client(redis_url: str, reconnect_interval_s: int) -> RedisStreamClient:
     """
-    Create a Redis connection pool, verify connectivity with PING, wrap it in a
-    RedisStreamClient and register it as this module's singleton.
-    Raises redis.ConnectionError if Redis is unreachable.
+    Create the RedisStreamClient and register it as this module's singleton.
+    Error raised when Redis is unreachable.
     """
     global _redis_stream_client
     client = redis.asyncio.Redis.from_url(redis_url, decode_responses=True)

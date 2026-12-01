@@ -28,7 +28,7 @@ _CONNECTION_ERRORS = (*_TRANSIENT_ERRORS, asyncpg.InterfaceError)
 
 @contextmanager
 def _translated_errors() -> Iterator[None]:
-    """Re-raise asyncpg's errors from inside the block as SAPI errors."""
+    """Error raised when a statement in the block fails: asyncpg's error as a SAPI error."""
     try:
         yield
     except asyncpg.UniqueViolationError as exc:
@@ -45,8 +45,8 @@ async def _db_write_with_retry[T](config: DatabaseConfig, write: Callable[[], Aw
     """
     Run write, retrying it with exponential backoff while it fails in a way a fresh attempt
     can clear.
-    Raises ServiceUnavailableError once max_retry attempts have failed or the database is
-    unreachable, UniqueConstraintError or DatabaseError on any other database failure.
+    Error raised when the write still fails after max_retry attempts, or fails in a way a
+    retry can't clear.
     """
     with _translated_errors():
         attempt = 1
@@ -75,10 +75,7 @@ class TransactionConnection:
         self._conn = conn
 
     async def execute(self, query: str, *args: object) -> None:
-        """
-        Execute a write statement.
-        Raises ServiceUnavailableError, UniqueConstraintError or DatabaseError.
-        """
+        """Execute a write statement."""
         with _translated_errors():
             await self._conn.execute(query, *args)
 
@@ -86,8 +83,6 @@ class TransactionConnection:
         """
         Execute a write statement with a RETURNING clause and return its first row, or None if
         it affected no rows.
-        Raises ServiceUnavailableError if the connection is lost, UniqueConstraintError or
-        DatabaseError on any other database failure.
         """
         with _translated_errors():
             return await self._conn.fetchrow(query, *args)
@@ -105,10 +100,7 @@ class DatabaseClient:
         self._config = config
 
     async def execute(self, query: str, *args: object) -> None:
-        """
-        Execute a write statement, retrying it while the failure is transient.
-        Raises ServiceUnavailableError, UniqueConstraintError or DatabaseError.
-        """
+        """Execute a write statement, retrying it while the failure is transient."""
 
         async def write() -> None:
             async with self._pool.acquire() as conn:
@@ -120,7 +112,6 @@ class DatabaseClient:
         """
         Execute a write statement with a RETURNING clause, retrying it while the failure is
         transient, and return its first row, or None if it affected no rows.
-        Raises ServiceUnavailableError, UniqueConstraintError or DatabaseError.
         """
 
         async def write() -> asyncpg.Record | None:
@@ -133,19 +124,13 @@ class DatabaseClient:
         """
         Execute a SELECT and return the first matching row, or None. No retry — reads are
         safe to re-issue by the caller.
-        Raises ServiceUnavailableError on a connection failure, DatabaseError on
-        any other Postgres error.
         """
         with _translated_errors():
             async with self._pool.acquire() as conn:
                 return await conn.fetchrow(query, *args)
 
     async def fetch_all(self, query: str, *args: object) -> list[asyncpg.Record]:
-        """
-        Execute a SELECT and return every matching row.
-        Raises ServiceUnavailableError on a connection failure, DatabaseError on any other
-        Postgres error.
-        """
+        """Execute a SELECT and return every matching row."""
         with _translated_errors():
             async with self._pool.acquire() as conn:
                 return await conn.fetch(query, *args)
@@ -155,8 +140,7 @@ class DatabaseClient:
         """
         Open a transaction for the block's statements. It commits when the block exits
         normally and rolls back when the block raises.
-        Raises ServiceUnavailableError if the database is unreachable, DatabaseError on any
-        other database failure.
+        Error raised when the block or the commit fails.
         """
         conn = await _db_write_with_retry(self._config, self._begin)
         try:
@@ -172,7 +156,8 @@ class DatabaseClient:
             await self._pool.release(conn)
 
     async def _begin(self) -> PoolConnectionProxy:
-        """Acquire a pool connection and open a transaction on it."""
+        """Acquire a pool connection and open a transaction on it. Error raised when the
+        transaction can't be opened."""
         conn = await self._pool.acquire()
         try:
             await conn.execute("BEGIN")
@@ -200,7 +185,7 @@ _db_client: DatabaseClient | None = None
 def get_db_client() -> DatabaseClient:
     """
     Return the process's one DatabaseClient instance.
-    Raises ServiceUnavailableError if called before create_db_client() has run.
+    Error raised when called before create_db_client() has run.
     """
     if _db_client is None:
         raise ServiceUnavailableError(
@@ -210,11 +195,7 @@ def get_db_client() -> DatabaseClient:
 
 
 async def create_db_client(config: DatabaseConfig) -> DatabaseClient:
-    """
-    Create the asyncpg pool, wrap it in a DatabaseClient and register it as this module's
-    singleton. This is the only place asyncpg.create_pool() is called.
-    Called once in the FastAPI lifespan startup handler; raises if the DB is unreachable.
-    """
+    """Create the DatabaseClient and register it as this module's singleton."""
     global _db_client
     pool = await asyncpg.create_pool(dsn=config.url, min_size=2, max_size=config.pool_size)
     _db_client = DatabaseClient(pool, config)

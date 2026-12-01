@@ -79,8 +79,6 @@ class EntityEventRepository:
         Write the entities as one unit: if any write fails, none is stored. Returns the ones
         newly stored, each with its entity_event_id and created_at set; an entity whose article
         and stock already have a row is left out.
-        Raises ServiceUnavailableError if the database is unreachable, DatabaseError on any
-        other database failure.
         """
         persisted = []
         async with self._db.transaction() as tx:
@@ -127,17 +125,12 @@ class EntityEventRepository:
         """
         Return the entity_event_id of every row stored for the article at source_url; an
         empty list if there is none.
-        Raises ServiceUnavailableError if the database is unreachable, DatabaseError on any
-        other database failure.
         """
         rows = await self._db.fetch_all(_SELECT_ENTITY_EVENT_IDS_BY_SOURCE_URL_SQL, source_url)
         return [row["entity_event_id"] for row in rows]
 
     async def fetch_entity_event(self, entity_event_id: UUID) -> EntityEvent | None:
-        """
-        Return the stored EntityEvent with this id, or None if there is none.
-        Raises ServiceUnavailableError or DatabaseError.
-        """
+        """Return the stored EntityEvent with this id, or None if there is none."""
         row = await self._db.fetch_one(_SELECT_ENTITY_EVENT_SQL, entity_event_id)
         return _row_to_entity_event(row) if row is not None else None
 
@@ -145,7 +138,6 @@ class EntityEventRepository:
         """
         Return every stored EntityEvent the Event was merged from; an empty list if there is
         none.
-        Raises ServiceUnavailableError or DatabaseError.
         """
         rows = await self._db.fetch_all(_SELECT_ENTITY_EVENTS_FOR_EVENT_SQL, event_id)
         return [_row_to_entity_event(row) for row in rows]
@@ -157,7 +149,7 @@ _entity_event_repository: EntityEventRepository | None = None
 def get_entity_event_repository() -> EntityEventRepository:
     """
     Return the process's one EntityEventRepository instance.
-    Raises ServiceUnavailableError if called before create_entity_event_repository() has run.
+    Error raised when called before create_entity_event_repository() has run.
     """
     if _entity_event_repository is None:
         raise ServiceUnavailableError(

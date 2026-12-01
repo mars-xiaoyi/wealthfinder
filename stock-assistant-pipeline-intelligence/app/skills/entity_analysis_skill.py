@@ -214,8 +214,7 @@ class EntityAnalysisSkill(SkillBase[EntityAnalysisInput, EntityAnalysisResult]):
         self._input_truncated = False
 
     async def llm_process(self) -> EntityAnalysisResult:
-        """Return the HKEX-listed companies the article mentions, each with its event.
-        Raises an LLMError if the LLM call fails."""
+        """Return the HKEX-listed companies the article mentions, each with its event."""
         body = self._input.body[: self._config.max_input_chars]
         self._input_truncated = len(body) < len(self._input.body)
         messages = [

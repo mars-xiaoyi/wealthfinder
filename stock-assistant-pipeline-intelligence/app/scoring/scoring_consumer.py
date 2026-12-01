@@ -99,7 +99,8 @@ class ScoringConsumer:
 
     async def _route(self, message: StreamMessage) -> None:
         """Skip a message whose Event is already being scored, dead-letter one that is malformed
-        or out of retries, and score any other's Event."""
+        or out of retries, and score any other's Event. Error raised when the stream Redis is
+        unreachable."""
         try:
             event_id = _get_valid_event_id(message)
             if event_id is None:
@@ -136,7 +137,7 @@ class ScoringConsumer:
         )
 
     async def _process_one(self, event_id: UUID, message_id: str) -> None:
-        """Score the Event."""
+        """Score the Event. Error raised when the stream Redis is unreachable."""
         try:
             await self._service.score_event(event_id)
             await self._redis_stream.ack(

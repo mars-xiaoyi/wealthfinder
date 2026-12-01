@@ -106,8 +106,8 @@ class CleanedNewsConsumer:
                 logger.warning("entity_analysis_reclaim_sweep_failed", exc_info=True)
 
     async def _route_batch(self, messages: Sequence[StreamMessage]) -> None:
-        """Route every message of a batch concurrently, returning once all are done. Raises
-        the stream Redis error if one stopped a message's handling."""
+        """Route every message of a batch concurrently, returning once all are done. Error
+        raised when the stream Redis stopped a message's handling."""
         start = time.perf_counter()
         results = await asyncio.gather(
             *(self._route(message) for message in messages), return_exceptions=True
@@ -125,7 +125,8 @@ class CleanedNewsConsumer:
 
     async def _route(self, message: StreamMessage) -> None:
         """Skip a message whose article is already in flight, dead-letter one that is malformed
-        or out of retries, and process any other."""
+        or out of retries, and process any other. Error raised when the stream Redis is
+        unreachable."""
         try:
             cleaned_id = _get_valid_cleaned_id(message)
             if cleaned_id is None:
@@ -177,8 +178,8 @@ class CleanedNewsConsumer:
 
     async def _analyse(self, cleaned_id: UUID, message_id: str) -> None:
         """Analyse the article and ACK its message. A failed analysis leaves the message
-        un-ACKed; a rate-limited one also pauses the layer's new work. Raises the stream Redis
-        error if the ACK fails."""
+        un-ACKed; a rate-limited one also pauses the layer's new work. Error raised when
+        the stream Redis is unreachable."""
         try:
             await self._service.find_entity_events(cleaned_id)
             await self._redis_stream.ack(

@@ -138,7 +138,8 @@ class AggregationConsumer:
 
     async def _route(self, message: StreamMessage) -> None:
         """Skip a message whose EntityEvent is already in flight, dead-letter one that is
-        malformed or out of retries, and route any other's EntityEvent."""
+        malformed or out of retries, and route any other's EntityEvent. Error raised when the
+        stream Redis is unreachable."""
         try:
             entity_event_id = _get_valid_entity_event_id(message)
             if entity_event_id is None:
@@ -175,7 +176,8 @@ class AggregationConsumer:
         )
 
     async def _route_one(self, entity_event_id: UUID, message_id: str) -> None:
-        """Route the EntityEvent to be merged."""
+        """Route the EntityEvent to be merged. Error raised when the routing is cancelled or the
+        stream Redis is unreachable."""
         try:
             await self._service.process_entity_event(
                 entity_event_id,

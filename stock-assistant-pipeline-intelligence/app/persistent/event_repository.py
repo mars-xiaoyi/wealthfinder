@@ -178,7 +178,6 @@ class EventRepository:
         fails, none is stored. Returns the Events written, fully populated: new ones, and ones
         whose merge state is newer than the stored one. An Event without event_type_secondary
         or source_list gets them computed from its EntityEvents.
-        Raises ServiceUnavailableError or DatabaseError.
         """
         written = []
         now = datetime.now(UTC)
@@ -214,10 +213,7 @@ class EventRepository:
         return written
 
     async def fetch_event(self, event_id: UUID) -> Event | None:
-        """
-        Return the stored Event with this id, or None if there is none.
-        Raises ServiceUnavailableError or DatabaseError.
-        """
+        """Return the stored Event with this id, or None if there is none."""
         row = await self._db.fetch_one(_SELECT_EVENT_SQL, event_id)
         return _row_to_event(row) if row is not None else None
 
@@ -233,7 +229,6 @@ class EventRepository:
         """
         Return the stored Events among event_ids whose current merge state has not been
         marked published.
-        Raises ServiceUnavailableError or DatabaseError.
         """
         rows = await self._db.fetch_all(_SELECT_UNPUBLISHED_EVENTS_SQL, event_ids)
         return [_row_to_event(row) for row in rows]
@@ -242,7 +237,6 @@ class EventRepository:
         """
         Record that the Event's merge state as of aggregation_updated_at was published; a
         newer version already marked stays marked.
-        Raises ServiceUnavailableError or DatabaseError.
         """
         await self._db.execute(_MARK_PUBLISHED_SQL, event_id, aggregation_updated_at)
 
@@ -250,7 +244,6 @@ class EventRepository:
         """
         Return the id of the stored Event the EntityEvent belongs to, or None if it belongs
         to none.
-        Raises ServiceUnavailableError or DatabaseError.
         """
         row = await self._db.fetch_one(_SELECT_MAPPED_EVENT_ID_SQL, entity_event_id)
         return row["event_id"] if row is not None else None
@@ -265,7 +258,6 @@ class EventRepository:
         """
         Store the Event's brief summary, made for its merge state as of aggregation_updated_at;
         fallback says whether it is the extractive fallback.
-        Raises ServiceUnavailableError or DatabaseError.
         """
         payload = {
             "version": brief_summary.version,
@@ -286,7 +278,10 @@ _event_repository: EventRepository | None = None
 
 
 def get_event_repository() -> EventRepository:
-    """Return the process's one EventRepository instance."""
+    """
+    Return the process's one EventRepository instance.
+    Error raised when called before create_event_repository() has run.
+    """
     if _event_repository is None:
         raise ServiceUnavailableError(
             "event repository is not initialized", category=ErrorCategory.DB

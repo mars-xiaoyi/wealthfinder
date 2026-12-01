@@ -132,7 +132,6 @@ def load_config() -> AppConfig:
     """
     Read environment variables, construct the AppConfig and store it as the module singleton.
     Called once at service startup in app/main.py lifespan.
-    Raises SAPIError if a required env var is missing.
     """
     global _config
     _config = AppConfig(
@@ -200,7 +199,7 @@ def load_config() -> AppConfig:
 def get_config() -> AppConfig:
     """
     Return the loaded AppConfig singleton.
-    Raises ServiceUnavailableError if load_config() has not been called yet.
+    Error raised when called before load_config() has run.
     """
     if _config is None:
         raise ServiceUnavailableError(

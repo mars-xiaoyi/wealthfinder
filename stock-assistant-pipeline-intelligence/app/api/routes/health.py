@@ -56,12 +56,12 @@ async def _check(
     component: str, probe: Coroutine[Any, Any, object], timeout_s: float
 ) -> ComponentStatus:
     """Run one dependency probe, bounded by timeout_s; any failure or timeout reports ERROR.
-
-    Not asyncio.wait_for: it waits for the cancelled probe to finish unwinding, and a driver's
-    cancellation cleanup can itself block on an unresponsive server (system-design.md §7.1).
+    Error raised when the request itself is cancelled.
     """
     task = asyncio.create_task(probe)
     try:
+        # Not asyncio.wait_for: it waits for the cancelled probe to finish unwinding, and a
+        # driver's cancellation cleanup can itself block on an unresponsive server.
         # asyncio.wait never raises the probe's own exception; that stays in the task.
         done, _ = await asyncio.wait({task}, timeout=timeout_s)
     except asyncio.CancelledError:
