@@ -3611,37 +3611,42 @@ class CleanedNewsConsumer:
 
 Reads batches (`read_from()`) and routes each message of a batch concurrently (`_route_batch()`, §11.3); nodes `A`–`D` of the flowchart below are its entire body.
 
-#### Method: `CleanedNewsConsumer._process_one(cleaned_id: UUID, message_id: str) -> None`
+#### Methods: `CleanedNewsConsumer._route(message: StreamMessage) -> None`, `_process_one(cleaned_id: UUID, message_id: str) -> None`
 
-Both `_consumer_loop()` (above) and `_reclaim_loop()` (below) route into this **same** method — the diagram below is system-design.md §3.2's flowchart, with implementation-level detail added; only how a message arrives at `_process_one()` differs between the two loops. Node `H` is the single call into `EntityAnalysisService.find_entity_events(cleaned_id)`, described above — its own internal steps aren't redrawn here.
+Both `_consumer_loop()` (above) and `_reclaim_loop()` (below) route every message through this **same** `_route()`, which applies §6.1's per-message isolation and routing order and calls `_process_one()` for a message that passes — the diagram below is system-design.md §3.2's flowchart, with implementation-level detail added; only how a message arrives at `_route()` differs between the two loops. Node `H` is the single call into `EntityAnalysisService.find_entity_events(cleaned_id)`, described above — its own internal steps aren't redrawn here.
 
 ```mermaid
 flowchart TD
     A([_consumer_loop]) --> B[create_group_if_not_exists\nstream:raw_news_cleaned / sapi-entity-analysis]
     B --> C[read_from COUNT=ENTITY_ANALYSIS_BATCH_SIZE BLOCK=ENTITY_ANALYSIS_BATCH_TIMEOUT_MS\nconsumer=config.consumer_name]
     C -->|Empty| C
-    C -->|Messages| D[gather over the batch: §6.1 dead-letter checks,\nthen _process_one\nnext read_from once all return]
-    D --> R{len get_hk_stock_list_cache\n> 0?}
-    R -->|No - not ready| S[Log warning hk_stock_list_not_ready\nDo not ACK - redeliver later]
-    R -->|Yes| E{cleaned_id in\nprocessing_cleaned_ids Set?}
+    C -->|Messages| D[gather _route over the batch\nnext read_from once all return]
+    D --> SH{v and cleaned_id valid?}
+    SH -->|No| DLM[dead_letter malformed\nACK]
+    SH -->|Yes| E{cleaned_id in\nprocessing_cleaned_ids Set?}
     E -->|Yes| F[Skip - already in flight\nleave unACKed for this delivery]
-    E -->|No| G[Add to Set — no await between\nthis check and this insert]
-    G --> W[worker_pool.dispatch _analyse\nSemaphore ENTITY_ANALYSIS_MAX_CONCURRENT\nwaits out any backoff]
+    E -->|No| RT{Reclaimed and delivery_count\n>= ENTITY_ANALYSIS_MAX_RETRY?}
+    RT -->|Yes| DLR[dead_letter retries_exhausted\nACK]
+    RT -->|No| G[Add to Set — no await between\nthe check and this insert]
+    G --> R{len get_hk_stock_list_cache\n> 0?}
+    R -->|No - not ready| S[Log warning hk_stock_list_not_ready\nRemove from Set\nDo not ACK - redeliver later]
+    R -->|Yes| W[worker_pool.dispatch _analyse\nSemaphore ENTITY_ANALYSIS_MAX_CONCURRENT\nwaits out any backoff]
     W --> H[service.find_entity_events cleaned_id\nEntityAnalysisService — see above]
     H -->|Returns normally\nsuccess or SADI 404| Q[Remove from Set\nACK]
     H -->|Raises LLMRateLimitError| L[worker_pool.trigger_backoff\nRemove from Set\nDo not ACK]
     H -->|Raises LLMProviderError, LLMAuthenticationError,\nor LLMSchemaViolationError| M[Remove from Set\nDo not ACK]
-    F & Q & L & M & S --> C
+    DLM & F & DLR & Q & L & M & S --> C
 ```
 
-> **`hk_stock_list_not_ready` gate:** checked before the in-flight Set and before `EntityAnalysisService`, as a synchronous side-effect-free read. Messages are **not ACKed**: an empty list would make every entity `found=false` and produce a permanently-wrong empty result. The reclaim loop (§6.1) redelivers after `STREAM_CLAIM_TIMEOUT_MS`.
+> **`hk_stock_list_not_ready` gate:** checked first thing in `_process_one()`, before `EntityAnalysisService`, as a synchronous side-effect-free read; `_route()` releases the in-flight entry as soon as it returns. Messages are **not ACKed**: an empty list would make every entity `found=false` and produce a permanently-wrong empty result. The reclaim loop (§6.1) redelivers after `STREAM_CLAIM_TIMEOUT_MS`.
 
-> **`_analyse()` wraps the `find_entity_events()` call and the ACK in `try`/`except SAPIError`/`except Exception`.** `except SAPIError` calls `trigger_backoff()` first when the error is an `LLMRateLimitError` (which subclasses `LLMError`, which subclasses `SAPIError`), then handles it like every other SAPI error — any other `LLMError` re-raised by `find_entity_events()`, a SADI outage, a DB write failure: log it at its own `log_level` with its `dev_message`, `cleaned_id` and `message_id`, and leave the message unACKed. Only the last is unanticipated: log ERROR `f"Unhandled exception: {exc!r}"` with `exc_info`, leave the message unACKed, and don't re-raise. `_process_one()` removes `cleaned_id` from `processing_cleaned_ids` in a `finally` around `dispatch()`. This limits an unanticipated bug to one message (Coroutine Monitoring, system-design.md §12.1, remains the fallback outside the wrapper); a repeating failure dead-letters at `delivery_count >= ENTITY_ANALYSIS_MAX_RETRY` (§6.1).
+> **`_analyse()` wraps the `find_entity_events()` call and the ACK in `try`/`except SAPIError`/`except Exception`.** `except SAPIError` calls `trigger_backoff()` first when the error is an `LLMRateLimitError` (which subclasses `LLMError`, which subclasses `SAPIError`), then handles it like every other SAPI error — any other `LLMError` re-raised by `find_entity_events()`, a SADI outage, a DB write failure: log it at its own `log_level` with its `dev_message`, `cleaned_id` and `message_id`, and leave the message unACKed. Only the last is unanticipated: log ERROR `f"Unhandled exception: {exc!r}"` with `exc_info`, leave the message unACKed, and don't re-raise. `_route()` removes `cleaned_id` from `processing_cleaned_ids` in a `finally` around `_process_one()`, so it is released on every outcome, cancellation included. This limits an unanticipated bug to one message (Coroutine Monitoring, system-design.md §12.1, remains the fallback outside the wrapper); a repeating failure dead-letters at `delivery_count >= ENTITY_ANALYSIS_MAX_RETRY` (§6.1).
 
 ```
-Purpose : The single entry point for processing one message, from either _consumer_loop()
-          or _reclaim_loop() (§6.1). Implements the flowchart from the
-          hk_stock_list_not_ready gate onward. The check-then-insert into
+Purpose : _route() is the single entry point for one message, from either _consumer_loop()
+          or _reclaim_loop() (§6.1): shape check, in-flight skip, retry-exhaustion check,
+          then the insert and _process_one() (the hk_stock_list_not_ready gate and
+          worker_pool.dispatch()). The check-then-insert into
           processing_cleaned_ids has no `await` in between, which makes concurrent calls from
           both loops race-free and distinguishes a still-in-flight duplicate (entry present)
           from an orphaned one (entry absent, e.g. after a crash). The insert happens before
@@ -3658,12 +3663,10 @@ Purpose : while True: await asyncio.sleep(STREAM_CLAIM_TIMEOUT_MS / 1000);
           try: autoclaim(stream=RawNewsCleanedStream.NAME,
           group=RawNewsCleanedStream.CONSUMER_GROUP, consumer=config.consumer_name,
           min_idle_ms=STREAM_CLAIM_TIMEOUT_MS, count=ENTITY_ANALYSIS_BATCH_SIZE).
-          For each reclaimed message: if delivery_count >= ENTITY_ANALYSIS_MAX_RETRY,
-          dead_letter() to EntityAnalysisDeadLetterStream (never reaches
-          _process_one()).
-          Otherwise, run the shape check (§6.1), then extract cleaned_id from fields and
-          call _process_one(cleaned_id, message_id) — the claimed messages gathered as one
-          batch, identical to _consumer_loop() (§11.3).
+          Route the claimed messages through _route() (shape check, in-flight
+          skip, dead_letter() to EntityAnalysisDeadLetterStream at
+          delivery_count >= ENTITY_ANALYSIS_MAX_RETRY, otherwise _process_one()),
+          gathered as one batch, identical to _consumer_loop() (§11.3).
           except redis.ConnectionError / redis.TimeoutError: log warning
           entity_analysis_redis_stream_unreachable (§6.1's Reconnect behaviour).
           except Exception: log warning entity_analysis_reclaim_sweep_failed
@@ -3675,7 +3678,7 @@ The sweep body is wrapped in `except Exception` as specified in §6.1.
 #### Idempotency (system-design.md §3.4)
 
 Two layers, both required, one per class:
-1. **In-memory `Set[str]` `processing_cleaned_ids`, owned by `CleanedNewsConsumer`** — guards concurrent duplicate dispatch, whether the duplicate arrives from the same batch, a later `read_from()` batch, or `_reclaim_loop()`. Safe with no locking (single-threaded asyncio) precisely because check-and-insert has no `await` between them (see `_process_one()` above).
+1. **In-memory `Set[str]` `processing_cleaned_ids`, owned by `CleanedNewsConsumer`** — guards concurrent duplicate dispatch, whether the duplicate arrives from the same batch, a later `read_from()` batch, or `_reclaim_loop()`. Safe with no locking (single-threaded asyncio) precisely because check-and-insert has no `await` between them (see `_route()` above).
 2. **DB composite unique index on `entity_events (source_url, stock_code)`, enforced inside `EntityEventRepository.persist_entities()`**, `INSERT ... ON CONFLICT (source_url, stock_code) DO NOTHING` — guards cross-batch/cross-restart redelivery, per-entity. This is the layer that actually saves you if a duplicate *does* get past the Set (e.g. a genuine crash-and-restart, where the Set was wiped) — the DB write, not the Set, is the real correctness guarantee, the same relationship the Set/DB-constraint pair always has.
 3. **Redelivery after persist, handled by `EntityAnalysisService.find_entity_events()`'s step 3 (§11.1)** — an article whose rows already exist is republished rather than re-analysed (system-design.md §3.4); Aggregation absorbs the resulting duplicate signal (§12.1).
 
@@ -3958,7 +3961,7 @@ Reads batches from `stream:entity_event_completed` (`read_from()`) and passes ea
 
 #### Flowchart (system-design.md §4.2 + §4.5, with the Coroutine Manager and flush triggers made explicit) — `AggregationConsumer._route_one()`
 
-`_consumer_loop()` (above) and `_reclaim_loop()` (below) pass every message to `_route(message)`, which applies §6.1's per-message isolation, retry-exhaustion check and shape check (node `DL` below; outcome in §12.6) and otherwise calls `_route_one(entity_event_id, message_id)`. The rest of the diagram is `_route_one()`'s body (steps `RTE` onward); the two loops differ only in how they obtain messages. Node `D` is the call into `AggregationService.process_entity_event()`, described above — its own internal steps (fetch, route, enqueue) aren't redrawn here.
+`_consumer_loop()` (above) and `_reclaim_loop()` (below) pass every message to `_route(message)`, which applies §6.1's per-message isolation and routing order — shape check, in-flight skip, retry-exhaustion check (nodes `SH`–`ADD` below; dead-letter outcomes in §12.6) — and calls `_route_one(entity_event_id, message_id)` once the EntityEvent is marked in flight. The rest of the diagram (node `D`) is `_route_one()`'s body; the two loops differ only in how they obtain messages. Node `D` is the call into `AggregationService.process_entity_event()`, described above — its own internal steps (fetch, route, enqueue) aren't redrawn here.
 
 ```mermaid
 flowchart TD
@@ -3966,18 +3969,21 @@ flowchart TD
     B --> C[read_from COUNT=AGG_BATCH_SIZE BLOCK=AGG_BATCH_TIMEOUT_MS\nconsumer=config.consumer_name]
     C -->|Empty - queue-empty trigger| FLUSH[service.flush]
     C -->|AGG_DB_FLUSH_INTERVAL_S elapsed\nsince last flush, checked each iteration| FLUSH
-    C -->|Messages| DL{_route: out of retries\nor malformed?}
-    DL -->|Yes| DLW[dead_letter to AggregationDeadLetterStream]
+    C -->|Messages| SH{_route: v and\nentity_event_id valid?}
+    SH -->|No| DLW[dead_letter malformed\nACK]
     DLW --> C
-    DL -->|No| RTE{entity_event_id in\n_enqueued Set?}
+    SH -->|Yes| RTE{entity_event_id in\n_enqueued Set?}
     RTE -->|Yes| SKIP[Skip - already in flight\nleave unACKed for this delivery]
-    RTE -->|No| ADD[Add to _enqueued Set — no await\nbetween this check and this insert]
+    RTE -->|No| RT{Reclaimed and delivery_count\n>= AGG_MAX_RETRY?}
+    RT -->|Yes| DLR[dead_letter retries_exhausted\nACK]
+    DLR --> C
+    RT -->|No| ADD[Add to _enqueued Set — no await\nbetween the check and this insert]
     ADD --> D[service.process_entity_event entity_event_id, on_success\nAggregationService — see above]
     D --> C
     FLUSH --> C
 ```
 
-> **`D` returns once the entity_event is enqueued onto its `GroupCoroutine`, not when it is processed.** The ACK happens later via `on_success` → `self._on_success(...)` (§12.3), so it isn't drawn here; `SKIP` is the only outcome `_route_one()` produces synchronously.
+> **`D` returns once the entity_event is enqueued onto its `GroupCoroutine`, not when it is processed.** The ACK happens later via `on_success` → `self._on_success(...)` (§12.3), so it isn't drawn here.
 
 #### Method: `AggregationConsumer._on_success(entity_event_id: UUID, message_id: str) -> None`
 
@@ -3994,8 +4000,9 @@ An explicit-argument method, testable in isolation. `process_entity_event()` nev
 ```
 Purpose : Shared entry point for routing one EntityEvent id, whether it
           arrived via _consumer_loop()'s read_from() or _reclaim_loop()'s
-          autoclaim() (§6.1). Implements the flowchart above from the
-          _enqueued check onward, then calls
+          autoclaim() (§6.1), called by _route() once the id is in _enqueued
+          (the check-then-insert lives in _route(), ahead of the
+          retry-exhaustion check, §6.1's routing order). Calls
           self._service.process_entity_event(entity_event_id,
           lambda: self._on_success(entity_event_id, message_id),
           lambda: self._enqueued.discard(entity_event_id)). A failure
@@ -4032,12 +4039,10 @@ Purpose : while True: await asyncio.sleep(STREAM_CLAIM_TIMEOUT_MS / 1000);
           try: autoclaim(stream=EntityEventCompletedStream.NAME,
           group=EntityEventCompletedStream.CONSUMER_GROUP, consumer=config.consumer_name,
           min_idle_ms=STREAM_CLAIM_TIMEOUT_MS, count=AGG_BATCH_SIZE).
-          For each reclaimed message, one at a time: if delivery_count >= AGG_MAX_RETRY,
-          dead_letter() to AggregationDeadLetterStream (never reaches
-          _route_one()). Otherwise,
-          run the shape check (§6.1), then extract entity_event_id from fields and
-          call _route_one(entity_event_id, message_id) — identical call as
-          _consumer_loop() uses.
+          Route each reclaimed message, one at a time, through _route() — the
+          same call _consumer_loop() makes: shape check, in-flight skip,
+          dead_letter() to AggregationDeadLetterStream at
+          delivery_count >= AGG_MAX_RETRY, otherwise _route_one().
           except redis.ConnectionError / redis.TimeoutError: log warning
           aggregation_redis_stream_unreachable (§6.1's Reconnect behaviour).
           except Exception: log warning aggregation_reclaim_sweep_failed
@@ -4302,7 +4307,7 @@ def create_event_aggregation_store() -> EventAggregationStore:
 | `RedisStateClient` unreachable, or any other failure inside the unit of work (duplicate-check read, replaced-Event persist, merge, upsert, ACK) | Caught by `_merge()`'s own `try`/`except` (§12.1): log with `entity_event_id`/`group_key` at the error's own level (a `SAPIError`'s `log_level`; ERROR for anything else, including untranslated Redis errors), call `on_failure()` (discard from `_enqueued`, no ACK), don't re-raise — the group keeps running and the reclaim loop retries |
 | DB Flush failure | `EventRepository.persist_events()` (§10.2) rolls back and re-raises after `_db_write_with_retry()`'s retries are exhausted (§5.2); `AggregationService.flush()` propagates; `_consumer_loop()` (§12.2) logs it at the error's own level and continues — the next trigger retries the same still-active Redis state, nothing is lost |
 | `GroupCoroutine` failure | Only reachable by a bug in `_merge()`'s own failure handling (§12.3's backstop): `_run()` logs CRITICAL `aggregation_group_work_failed` and continues with the group's next item — the group, the consumer loop, and the layer Task all keep running. Each group runs in its own never-awaited Task, so this never reaches Coroutine Monitoring (§16) or `layers.aggregation`. Only the failing item is lost: its `_enqueued` entry stays set, so redeliveries are skipped until it's dead-lettered at `AGG_MAX_RETRY` — acceptable for a genuine bug, which redelivery couldn't fix anyway |
-| Malformed message (`v` missing or unrecognised, `entity_event_id` missing or not a UUID), or `delivery_count >= AGG_MAX_RETRY` | Dead-lettered to `stream:aggregation_dead_letter`, ACKed and logged WARNING `message_dead_lettered` (§6.1's `dead_letter()`) with `reason` `malformed` / `retries_exhausted`; never reaches `_route_one()` (§6.1) |
+| Malformed message (`v` missing or unrecognised, `entity_event_id` missing or not a UUID), or `delivery_count >= AGG_MAX_RETRY` | Dead-lettered to `stream:aggregation_dead_letter`, ACKed and logged WARNING `message_dead_lettered` (§6.1's `dead_letter()`) with `reason` `malformed` / `retries_exhausted`; never reaches `_route_one()`; a message whose EntityEvent is still in flight is skipped before the retry check, so it is never dead-lettered (§6.1) |
 | `RedisStreamClient` unreachable | Per §6.1's reconnect behaviour |
 
 ---
