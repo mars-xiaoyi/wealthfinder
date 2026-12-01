@@ -601,7 +601,7 @@ This document does not introduce new design — every ticket below implements so
 **Depends on:** Scoring: Consume Aggregated Events (for `score_event()`); Spike: Scoring LLM Skills (for the few-shot examples and any §8.3 fixes); Entity Analysis: LLM Entity Extraction (for `SkillBase`, the LLM Adapter with `GenerationConfig`)
 **Scope:** Generate and store an Event's Traditional Chinese summary from its constituent EntityEvents, with an extractive fallback on a schema violation (impl.md §8.3, §13.1 steps 2, 4, 5; design rationale: design.md §9.5, §5.9).
 - `app/models/event.py`: `BriefSummary`, `Event.brief_summary`, `brief_summary_aggregation_updated_at`, `brief_summary_fallback`; `_row_to_event()` parses them (§3.3, §10.2).
-- `app/skills/brief_summary_skill.py`: `BriefSummaryInput` (including `source_weights`), `BriefSummaryResult`, `BriefSummarySkillLog`, `InputSummary`, `BRIEF_SKILL_VERSION`, `_GENERATION_CONFIG` (temperature 0, 1024), `build_prompt()` with the verbatim prompt and the spike's few-shot examples, `llm_process()`, business-constraint validation, `fallback_output()`.
+- `app/skills/brief_summary_skill.py`: `BriefSummaryInput` (including `source_weights`), `BriefSummaryResult`, `BriefSummarySkillLog`, `InputSummary`, `BRIEF_SKILL_VERSION`, `_GENERATION_CONFIG` (temperature 0, 1024), the verbatim prompt with the spike's few-shot examples, `_group_and_order_events()`/`_build_messages()`, `llm_process()`, `_truncate_summary()`, `_get_fallback_output()`.
 - `app/persistent/event_repository.py`: `update_brief_summary()` (§10.2).
 - `app/scoring/scoring_service.py`: step 2's `brief_task` start, steps 4 and 5 (§13.1).
 **Acceptance criteria** (per impl.md §8.3, §13.1):

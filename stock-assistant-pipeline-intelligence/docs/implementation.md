@@ -2176,7 +2176,7 @@ Design rationale for the input-selection rules below ("Input construction") and 
 5. 同一指標有多個不同數值（如盤中及全日股價變動）→ 採用標明「全日」或最新的數值，不得混用
 ```
 
-The user message is built by `build_prompt()` ("Input construction", below).
+The user message is built by `_build_messages()` ("Input construction", below).
 
 **Few-shot Example 1 — Financial data, several sources:**
 ```
@@ -2259,7 +2259,9 @@ class BriefSummarySkill(SkillBase):   # base: app/skills/skill_base.py, §8.1
     def __init__(self, input: BriefSummaryInput):
         super().__init__(input)   # sets self._input/_llm_calls/_llm_errors (§8.1)
         self._adapter = get_llm_adapter()   # §7.3
-        self._input_summary, self._messages = build_prompt()   # Input construction, below — reads self._input
+        articles = self._group_and_order_events()   # Input construction, below — reads self._input
+        self._input_summary = InputSummary(...)      # counted over articles (below)
+        self._messages = self._build_messages(articles)
 ```
 
 `run()` is inherited from `SkillBase` (§8.1) — not redefined here.
@@ -2273,12 +2275,12 @@ try:
     structured = generate_structured(self._messages, output_schema=BriefSummary, generation_config=_GENERATION_CONFIG)
     append LlmCallMetric(purpose="structured_output", ...from structured) to self._llm_calls
     output = structured.output
-    apply Business Constraint Validation (table below) to output
+    self._truncate_summary(output)                        # Business Constraint Validation, below
     fallback, fallback_reason = False, None
 except LLMSchemaViolationError as err:
     append LlmErrorEntry(call_index=len(self._llm_calls) + 1, error_type="LLMSchemaViolationError",
                           error_detail=str(err), retried=False) to self._llm_errors
-    output = fallback_output()                            # Fallback, below — reads self._input
+    output = self._get_fallback_output()                  # Fallback, below — reads self._input
     fallback, fallback_reason = True, "schema_violation"
     log warning brief_summary_fallback
 
@@ -2331,7 +2333,7 @@ class BriefSummarySkillLog:
     timestamp: datetime
 ```
 
-**Input construction** — `build_prompt()`, called from `__init__()` above (design rationale: system-design.md §9.5). 【實體信息】: `stock_code`, `event_type_primary`, `event_type_secondary` from `input.event`; `company_name` from `input.constituent_entity_events[0].stock.company_name` (every constituent shares the Event's `stock_code`, §12.3). 【各文章實體摘要】 selection:
+**Input construction** — `_group_and_order_events()` selects the articles and `_build_messages()` builds the messages, both called from `__init__()` above (design rationale: system-design.md §9.5). 【實體信息】: `stock_code`, `event_type_primary`, `event_type_secondary` from `input.event`; `company_name` from `input.constituent_entity_events[0].stock.company_name_zh` (every constituent shares the Event's `stock_code`, §12.3). An article's publication time below is `EntityEvent.get_published_at()` — `published_at`, or `created_at` when the article has none. 【各文章實體摘要】 selection:
 
 ```
 1. Per-source cap: retain at most 3 articles per source_name;
@@ -2341,7 +2343,7 @@ class BriefSummarySkillLog:
    same weight by latest published_at first).
 ```
 
-The user message, one `- [SOURCE_NAME]` line per retained article in that order; `event_type_secondary` is joined with `、`, or `無` when it is `None`:
+The user message, one `- [SOURCE_NAME]` line per retained article in that order; `event_type_secondary` is joined with `、`, or `無` when it is `None` or empty:
 
 ```
 【實體信息】
@@ -2366,11 +2368,11 @@ Schema validation (§7.3) enforces only `BriefSummary`'s field types; the length
 | `summary_full` | ≤150 chars | Truncate to 150 chars; log `BusinessValidationError` |
 | `key_numbers` | Max 3 items | Retain first 3; discard remainder; log `BusinessValidationError` |
 
-Applied to the schema-validated `BriefSummary` right after `generate_structured()` returns.
+`_truncate_summary()` applies it to the schema-validated `BriefSummary` right after `generate_structured()` returns.
 
 #### Fallback (system-design.md §5.9, §9.7)
 
-`fallback_output()`, called from `llm_process()` above:
+`_get_fallback_output()`, called from `llm_process()` above:
 
 ```
 summary_short = headline of the constituent EntityEvent whose source_name has the
