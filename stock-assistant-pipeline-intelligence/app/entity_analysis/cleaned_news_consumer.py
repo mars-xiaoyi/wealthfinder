@@ -32,6 +32,7 @@ def _get_valid_cleaned_id(message: StreamMessage) -> UUID | None:
     try:
         return UUID(message.fields["cleaned_id"])
     except (KeyError, ValueError):
+        logger.warning("entity_analysis_cleaned_id_invalid", message_id=message.id, exc_info=True)
         return None
 
 

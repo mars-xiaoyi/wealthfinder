@@ -29,6 +29,7 @@ def _get_valid_entity_event_id(message: StreamMessage) -> UUID | None:
     try:
         return UUID(message.fields["entity_event_id"])
     except (KeyError, ValueError):
+        logger.warning("aggregation_entity_event_id_invalid", message_id=message.id, exc_info=True)
         return None
 
 
