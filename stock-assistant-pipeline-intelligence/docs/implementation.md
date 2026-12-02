@@ -4470,8 +4470,8 @@ Purpose : 1. event = await self._event_repo.fetch_event(event_id) (§10.2).
                reuses it (step 2) — a failure of that write is logged as warning
                brief_summary_salvage_failed and doesn't replace the original error;
                then re-raise step 3's exception (unACKed, retried). If brief_task itself
-               failed, there's nothing to store — it already logged its own
-               brief_summary_completed.
+               failed, there's nothing to store — log brief_summary_completed as
+               step 4 does.
              - asyncio.CancelledError (shutdown, layer-Task restart): cancel brief_task
                and re-raise, rather than holding up shutdown for an LLM call.
           4. (Not reused only.) result = await brief_task — picks up whatever step 2 already
