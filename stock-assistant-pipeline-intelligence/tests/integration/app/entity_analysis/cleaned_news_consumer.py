@@ -1028,43 +1028,6 @@ LIVE_VERTEX_CAP_ENV = {
 }
 
 
-class CountingLLMAdapter(LLMAdapter):
-    """Forwards every call to the real adapter, counting how many run at once."""
-
-    def __init__(self, inner: LLMAdapter) -> None:
-        self._inner = inner
-        self.in_flight = 0
-        self.peak_in_flight = 0
-
-    async def generate_structured(self, messages, output_schema, generation_config):
-        self.in_flight += 1
-        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
-        try:
-            return await self._inner.generate_structured(messages, output_schema, generation_config)
-        finally:
-            self.in_flight -= 1
-
-    async def close(self) -> None:
-        await self._inner.close()
-
-
-@pytest.fixture
-def counting_llm(monkeypatch: pytest.MonkeyPatch) -> Callable[[], CountingLLMAdapter]:
-    """Make the app's lifespan register the real Vertex AI adapter behind a CountingLLMAdapter.
-    Returns a getter for it, as it exists only once the app has started."""
-    created: list[CountingLLMAdapter] = []
-    create_real = vertex_adapter.create_llm_adapter
-
-    def create_llm_adapter(config: Any) -> CountingLLMAdapter:
-        counting = CountingLLMAdapter(create_real(config))
-        monkeypatch.setattr(vertex_adapter, "_llm_adapter", counting)
-        created.append(counting)
-        return counting
-
-    monkeypatch.setattr(main, "create_llm_adapter", create_llm_adapter)
-    return lambda: created[0]
-
-
 @pytest.mark.vertex
 # Room for the 300 s wait below, plus startup with the real HKEX download.
 @pytest.mark.timeout(360)
