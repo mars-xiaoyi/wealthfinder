@@ -206,7 +206,7 @@ class BriefSummarySkill(SkillBase[BriefSummaryInput, BriefSummaryResult]):
     def _build_messages(self, articles: list[EntityEvent]) -> list[Message]:
         event = self._input.event
         secondary = "、".join(event.event_type_secondary or []) or "無"
-        company_name = self._input.constituent_entity_events[0].stock.company_name_zh
+        company_name = self._input.constituent_entity_events[0].stock.company_name
         summaries = "\n".join(
             f"- [{article.source_name}] {article.analysis_outcome.output.entity_summary}"
             for article in articles

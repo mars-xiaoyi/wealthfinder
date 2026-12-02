@@ -10,6 +10,7 @@ from app.common.errors import SAPIError, ServiceUnavailableError
 from app.config import ScoringConfig
 from app.llm.errors import LLMError
 from app.logger import get_logger
+from app.models.event import BriefSummary
 from app.models.event_score import EventScore, LLMScore, RuleScore
 from app.models.versioned_metadata import VersionedMetadata
 from app.persistent.entity_event_repository import get_entity_event_repository
@@ -29,14 +30,9 @@ from app.skills.brief_summary_skill import (
     BriefSummaryResult,
     BriefSummarySkill,
 )
+from app.skills.event_scoring_skill import EventLLMScoringInput, EventLLMScoringSkill
 
 logger = get_logger(__name__)
-
-# Stands in for the LLM's score, as if it had fallen back: no impact, so direction comes from
-# the sentiment.
-_LLM_SCORE_PLACEHOLDER = VersionedMetadata(
-    version="none", output=LLMScore(stock_impact_score=0.0, adjustment_reason="")
-)
 
 
 @dataclass
@@ -76,7 +72,7 @@ class ScoringService:
         Event no longer stored is skipped, and so is one re-aggregated since it was read. A
         version already scored is announced again without being scored, and a version already
         summarized keeps its summary.
-        Error raised when the active sources can't be counted.
+        Error raised when the active sources can't be counted, or the score fails to generate.
         """
         event = await self._event_repo.fetch_event(event_id)
         if event is None:
@@ -123,13 +119,46 @@ class ScoringService:
                 await self._salvage_brief_summary(event_id, expected, brief_task)
             raise
 
-        if brief_task is not None:
-            await self._store_brief_summary(event_id, expected, await brief_task)
+        if brief_task is None:
+            # Stored together with the summary.
+            assert event.brief_summary is not None and event.brief_summary_fallback is not None
+            brief_summary = event.brief_summary
+            brief_from_fallback = event.brief_summary_fallback
+        else:
+            brief_result = await brief_task
+            brief_summary = await self._store_brief_summary(event_id, expected, brief_result)
+            brief_from_fallback = brief_result.skill_log.fallback
 
         if await self._is_stale(event_id, expected):
+            logger.info(
+                "Event Scoring: Event changed before scoring, score skipped",
+                event_id=str(event_id),
+            )
             return
-        llm_score_detail = _LLM_SCORE_PLACEHOLDER
+        scoring_result = await EventLLMScoringSkill(
+            EventLLMScoringInput(
+                event, constituent_entity_events[0].stock, brief_summary, brief_from_fallback
+            )
+        ).run()
         scored_at = datetime.now(UTC)
+        logger.info(
+            "Event Scoring: score generation completed",
+            **dataclasses.asdict(scoring_result.skill_log) | {"event_id": str(event_id)},
+        )
+        if scoring_result.failure_reason is not None:
+            raise scoring_result.failure_reason
+        # Set whenever failure_reason is not.
+        assert scoring_result.output is not None
+
+        if await self._is_stale(event_id, expected):
+            logger.info(
+                "Event Scoring: Event changed while scoring, score not stored",
+                event_id=str(event_id),
+            )
+            return
+        llm_score_detail = VersionedMetadata(
+            scoring_result.skill_log.skill_version, scoring_result.output
+        )
         fused = _score_fusion(rule_score_detail.output, llm_score_detail.output, sentiment_agg)
         score = EventScore(
             score_id=uuid.uuid4(),
@@ -138,7 +167,7 @@ class ScoringService:
             base_rule_score=fused.base_rule_score,
             stock_impact_score=llm_score_detail.output.stock_impact_score,
             direction=fused.direction,
-            llm_fallback=True,
+            llm_fallback=scoring_result.skill_log.fallback,
             rule_score_detail=rule_score_detail,
             llm_score_detail=llm_score_detail,
             scored_at=scored_at,
@@ -148,29 +177,33 @@ class ScoringService:
             created_at=scored_at,
         )
         if await self._event_score_repo.persist_score_if_not_stale(score, expected) is None:
+            logger.info(
+                "Event Scoring: Event changed as the score was written, score not stored",
+                event_id=str(event_id),
+            )
             return
         await self._publish_event_scored(event_id)
 
     async def _store_brief_summary(
         self, event_id: UUID, expected: datetime, brief_result: BriefSummaryResult
-    ) -> None:
+    ) -> VersionedMetadata[BriefSummary]:
         """
-        Store the brief summary generated for the expected version of the Event.
+        Store and return the brief summary generated for the expected version of the Event.
         Error raised when the brief summary failed to generate.
         """
-        brief_log = dataclasses.asdict(brief_result.skill_log) | {"event_id": str(event_id)}
+        logger.info(
+            "Brief Summary: summary generation completed",
+            **dataclasses.asdict(brief_result.skill_log) | {"event_id": str(event_id)},
+        )
         if brief_result.failure_reason is not None:
-            logger.info("Brief Summary: summary generation completed", **brief_log)
             raise brief_result.failure_reason
         # Set whenever failure_reason is not.
         assert brief_result.output is not None
+        brief_summary = VersionedMetadata(brief_result.skill_log.skill_version, brief_result.output)
         await self._event_repo.update_brief_summary(
-            event_id,
-            VersionedMetadata(brief_result.skill_log.skill_version, brief_result.output),
-            expected,
-            brief_result.skill_log.fallback,
+            event_id, brief_summary, expected, brief_result.skill_log.fallback
         )
-        logger.info("Brief Summary: summary generation completed", **brief_log)
+        return brief_summary
 
     async def _salvage_brief_summary(
         self, event_id: UUID, expected: datetime, brief_task: asyncio.Task[BriefSummaryResult]
