@@ -2331,7 +2331,7 @@ class BriefSummarySkillLog:
     timestamp: datetime
 ```
 
-**Input construction** — `_group_and_order_events()` selects the articles and `_build_messages()` builds the messages, both called from `__init__()` above (design rationale: system-design.md §9.5). 【實體信息】: `stock_code`, `event_type_primary`, `event_type_secondary` from `input.event`; `company_name` from `input.constituent_entity_events[0].stock.company_name_zh` (every constituent shares the Event's `stock_code`, §12.3). An article's publication time below is `EntityEvent.get_published_at()` — `published_at`, or `created_at` when the article has none. 【各文章實體摘要】 selection:
+**Input construction** — `_group_and_order_events()` selects the articles and `_build_messages()` builds the messages, both called from `__init__()` above (design rationale: system-design.md §9.5). 【實體信息】: `stock_code`, `event_type_primary`, `event_type_secondary` from `input.event`; `company_name` from `input.constituent_entity_events[0].stock.company_name` (every constituent shares the Event's `stock_code`, §12.3). An article's publication time below is `EntityEvent.get_published_at()` — `published_at`, or `created_at` when the article has none. 【各文章實體摘要】 selection:
 
 ```
 1. Per-source cap: retain at most 3 articles per source_name;
@@ -2660,7 +2660,7 @@ adjustment_reason  = ""
 return LLMScore(stock_impact_score, adjustment_reason)
 ```
 
-`direction` is **not** set here — it is derived later in Score Fusion (§13.4) from Sentiment Aggregation's `weighted_signed_score` whenever `stock_impact_score == 0` and `result.skill_log.fallback == True` (system-design.md §5.7's `llm_fallback`). Processing continues — `llm_process()` returns normally with `skill_log.fallback=True`, `failure_reason=None`, rather than raising.
+`direction` is **not** set here — it is derived later in Score Fusion (§13.4) from Sentiment Aggregation's `weighted_signed_score` whenever `stock_impact_score == 0`, this fallback's or a genuinely neutral score (system-design.md §5.7). Processing continues — `llm_process()` returns normally with `skill_log.fallback=True`, `failure_reason=None`, rather than raising.
 
 ---
 
@@ -2678,7 +2678,7 @@ All three Skills catch the typed LLM exceptions internally and return a typed re
 
 ### 8.6 Skill Completion Log Events
 
-Each Skill builds a structured completion-log record into its result on every invocation (success, fallback, or `failure_reason` set); the calling Service logs it from `result.skill_log` via `app/logger.py`. `EntityAnalysisService` (§11.1) logs `entity_analysis_completed`, and `ScoringService` (§13) logs `brief_summary_completed`/`event_scoring_completed`. Field specs are each Skill's `*SkillLog` dataclass (§8.2–§8.4), sharing `LlmCallMetric`/`LlmErrorEntry` (§8.1); rationale: system-design.md §9.8. `lookup_stock` (§4.2) logs its own `lookup_stock_completed` independently.
+Each Skill builds a structured completion-log record into its result on every invocation (success, fallback, or `failure_reason` set); the calling Service logs it from `result.skill_log` via `app/logger.py`. `EntityAnalysisService` (§11.1) logs `entity_analysis_completed`, and `ScoringService` (§13) logs `brief_summary_completed`/`event_scoring_completed` — the latter only once the score is stored (§13.1 step 10). Field specs are each Skill's `*SkillLog` dataclass (§8.2–§8.4), sharing `LlmCallMetric`/`LlmErrorEntry` (§8.1); rationale: system-design.md §9.8. `lookup_stock` (§4.2) logs its own `lookup_stock_completed` independently.
 
 ---
 
@@ -4487,8 +4487,8 @@ Purpose : 1. event = await self._event_repo.fetch_event(event_id) (§10.2).
              expected, brief_from_fallback) (§10.2); log brief_summary_completed — unconditional: the
              Skill genuinely succeeded (step 4), independent of whatever
              staleness turns out to be true next.
-          6. _is_stale(event_id, expected) (§13.4)? return (ACKed the same
-             as success, §13.2 — nothing further to do). Positioned here,
+          6. _is_stale(event_id, expected) (§13.4)? log info scoring_stale; return
+             (ACKed the same as success, §13.2 — nothing further to do). Positioned here,
              not before step 5, so this checkpoint protects what actually
              needs protecting: the expensive EventLLMScoringSkill LLM call
              (step 7) about to run, not the cheap write just above it.
@@ -4497,9 +4497,10 @@ Purpose : 1. event = await self._event_repo.fetch_event(event_id) (§10.2).
              brief_from_fallback)).run() — fresh instance per call (§8.4); every
              constituent shares the Event's stock_code (§12.3), so [0] is fine.
              scored_at = datetime.now(timezone.utc), captured as soon as run() returns.
-          8. EventLLMScoringSkill's result.failure_reason set: log
-             event_scoring_completed; raise result.failure_reason.
-          9. _is_stale(event_id, expected) again? return.
+          8. EventLLMScoringSkill's result.failure_reason set: raise
+             result.failure_reason — logged by ScoringConsumer (§13.2), like any
+             LLMError; no event_scoring_completed, since no score is stored.
+          9. _is_stale(event_id, expected) again? log info scoring_stale; return.
           10. _score_fusion(rule_score_detail.output, result2.output, sentiment_agg)
               (§13.4) — unwrapping .output here since _score_fusion() (design
               rationale: system-design.md §5.7) works on the bare RuleScore value, not
@@ -4508,12 +4509,11 @@ Purpose : 1. event = await self._event_repo.fetch_event(event_id) (§10.2).
               scored_at (from step 7), llm_fallback=result2.skill_log.fallback,
               scored_aggregation_updated_at=expected, the fused fields —
               updated_at/created_at unused placeholders, ignored by
-              persist_score_if_not_stale()); log event_scoring_completed;
+              persist_score_if_not_stale());
               self._event_score_repo.persist_score_if_not_stale(score, expected)
-              (§10.3). None (stale): return. EventScore (scored): publish
-              stream:event_scored, then return — the caller doesn't need
-              to tell these two apart (both already logged
-              event_scoring_completed above), only whether to publish.
+              (§10.3). None (stale): log info scoring_stale; return. EventScore
+              (scored): log event_scoring_completed — only a stored score is
+              logged as completed; publish stream:event_scored, then return.
           Steps 1 onward have no outer try/except of their own — an
           unanticipated bug propagates uncaught to ScoringConsumer's own
           outer except Exception (see callout below), same split as
