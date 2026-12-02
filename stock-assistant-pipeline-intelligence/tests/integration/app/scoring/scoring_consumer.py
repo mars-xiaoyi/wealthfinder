@@ -19,8 +19,9 @@ from app import layer_tasks, main
 from app.common.error_categories import ErrorCategory
 from app.llm import vertex_adapter
 from app.llm.adapter import LLMAdapter, StructuredLLMResponse
-from app.llm.errors import LLMError, LLMSchemaViolationError
+from app.llm.errors import LLMError, LLMProviderError, LLMSchemaViolationError
 from app.models.event import BriefSummary
+from app.models.event_score import LLMScore
 from tests.integration.conftest import REFUSED_URL, Infra
 
 pytestmark = [pytest.mark.live, pytest.mark.timeout(120)]
@@ -303,30 +304,39 @@ SUMMARY = BriefSummary(
     summary_full="騰訊季度收入按年增長，盈利勝預期。",  # noqa: RUF001
     key_numbers=["收入增長 12%"],
 )
+LLM_SCORE = LLMScore(stock_impact_score=3.0, adjustment_reason="業績勝預期")
 
 
 class FakeLLMAdapter(LLMAdapter):
-    """Stands in for Vertex AI: a BriefSummary call answers SUMMARY, or raises error when it
-    is set. calls counts the calls per output schema name; started is set once a call starts.
-    A call waits for release when it is set, then for delay_s, before answering."""
+    """Stands in for Vertex AI: a BriefSummary call answers SUMMARY and an LLMScore call
+    answers score, unless errors holds an error for that output schema's name, which it raises.
+    calls counts the calls per output schema name; started is set once a call starts. A call
+    waits for release when it is set, then for delay_s, then runs hooks[schema name] when it
+    is set, before answering."""
 
     def __init__(self) -> None:
-        self.error: LLMError | None = None
+        self.errors: dict[str, LLMError] = {}
+        self.score = LLM_SCORE
+        self.hooks: dict[str, Callable[[], Awaitable[None]]] = {}
         self.calls: collections.Counter[str] = collections.Counter()
         self.started = asyncio.Event()
         self.release: asyncio.Event | None = None
         self.delay_s = 0.0
 
     async def generate_structured(self, messages, output_schema, generation_config):
-        self.calls[output_schema.__name__] += 1
+        name = output_schema.__name__
+        self.calls[name] += 1
         self.started.set()
         if self.release is not None:
             await self.release.wait()
         await asyncio.sleep(self.delay_s)
-        if self.error is not None:
-            raise self.error
+        if name in self.hooks:
+            await self.hooks[name]()
+        if name in self.errors:
+            raise self.errors[name]
+        output = SUMMARY if output_schema is BriefSummary else self.score
         return StructuredLLMResponse(
-            output=SUMMARY.model_copy(), input_tokens=800, output_tokens=120, latency_ms=10
+            output=output.model_copy(), input_tokens=800, output_tokens=120, latency_ms=10
         )
 
     async def close(self) -> None:
@@ -462,12 +472,45 @@ async def _wait_scored(probe: ScoringProbe, event_id: uuid.UUID, count: int) -> 
     return rows[0]
 
 
-async def start_scores_fresh_event(start_scoring, probe):
+def _fused_score(row: asyncpg.Record) -> float:
+    """The final score Score Fusion gives the row's own rule score, direction and LLM score."""
+    return abs(row["direction"] * row["base_rule_score"] * 0.67 + row["stock_impact_score"] * 0.66)
+
+
+@pytest.mark.parametrize(
+    ("answer", "llm_score", "direction", "llm_fallback"),
+    [
+        pytest.param(LLM_SCORE, LLM_SCORE, 1, False, id="positive"),
+        pytest.param(
+            LLMScore(stock_impact_score=-2.0, adjustment_reason="盈利遜預期"),
+            LLMScore(stock_impact_score=-2.0, adjustment_reason="盈利遜預期"),
+            -1,
+            False,
+            id="negative",
+        ),
+        pytest.param(
+            LLMSchemaViolationError("bad json", category=ErrorCategory.LLM),
+            LLMScore(stock_impact_score=0.0, adjustment_reason=""),
+            1,
+            True,
+            id="schema_violation_fallback",
+        ),
+    ],
+)
+async def start_scores_fresh_event(
+    start_scoring, probe, fake_llm, answer, llm_score, direction, llm_fallback
+):
     """
     E1 (EARNINGS, HKEX POSITIVE 0.8, MINGPAO NEGATIVE 0.4) with the tier weights HKEX 9.0 and
     MINGPAO 6.0 and 4 active sources: event type 9.0, authority 9.0, strength 6.4, heat 5.0, so
-    base 6.41; the weighted sentiment 0.32 gives direction 1 and a final score 6.41 * 0.67.
+    base 6.41. The LLM's score is fused into the stored score, its sign giving the direction;
+    an answer that doesn't fit the schema falls back to 0, so the weighted sentiment 0.32 gives
+    direction 1.
     """
+    if isinstance(answer, LLMError):
+        fake_llm.errors["LLMScore"] = answer
+    else:
+        fake_llm.score = answer
     event_id = await probe.seed(E1_CONSTITUENTS)
 
     async with start_scoring():
@@ -476,10 +519,10 @@ async def start_scores_fresh_event(start_scoring, probe):
         row = await _wait_scored(probe, event_id, 1)
 
     assert row["base_rule_score"] == pytest.approx(6.41, abs=1e-6)
-    assert row["abs_final_score"] == pytest.approx(4.2947, abs=1e-6)
-    assert row["stock_impact_score"] == 0.0
-    assert row["direction"] == 1
-    assert row["llm_fallback"] is True
+    assert row["stock_impact_score"] == llm_score.stock_impact_score
+    assert row["direction"] == direction
+    assert row["abs_final_score"] == pytest.approx(_fused_score(row), abs=1e-6)
+    assert row["llm_fallback"] is llm_fallback
     assert row["scored_aggregation_updated_at"] == T0
     rule_score_detail = json.loads(row["rule_score_detail"])
     assert rule_score_detail["version"] == "v1.0.0"
@@ -490,9 +533,10 @@ async def start_scores_fresh_event(start_scoring, probe):
         "source_heat_score": pytest.approx(5.0, abs=1e-6),
     }
     assert json.loads(row["llm_score_detail"]) == {
-        "version": "none",
-        "output": {"stock_impact_score": 0.0, "adjustment_reason": ""},
+        "version": "v1.0.0",
+        "output": llm_score.model_dump(),
     }
+    assert fake_llm.calls == {"BriefSummary": 1, "LLMScore": 1}
     assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
     assert await probe.pending() == {}
 
@@ -532,7 +576,7 @@ async def start_duplicate_message_republished(start_scoring, probe, fake_llm):
 
     assert dict(second) == dict(first)
     assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}] * 2
-    assert fake_llm.calls == {"BriefSummary": 1}
+    assert fake_llm.calls == {"BriefSummary": 1, "LLMScore": 1}
     assert await probe.pending() == {}
 
 
@@ -759,7 +803,7 @@ async def start_brief_summary_stored(start_scoring, probe, fake_llm):
             "key_numbers": ["收入增長 12%"],
         },
     }
-    assert fake_llm.calls == {"BriefSummary": 1}
+    assert fake_llm.calls == {"BriefSummary": 1, "LLMScore": 1}
     assert await probe.pending() == {}
 
 
@@ -767,7 +811,9 @@ async def start_brief_summary_schema_violation_fallback(start_scoring, probe, fa
     """An answer that doesn't fit the schema stores the highest-weight source's headline, and
     the Event is still scored."""
     event_id = await probe.seed(E1_CONSTITUENTS, E1_TEXTS)
-    fake_llm.error = LLMSchemaViolationError("bad json", category=ErrorCategory.LLM)
+    fake_llm.errors["BriefSummary"] = LLMSchemaViolationError(
+        "bad json", category=ErrorCategory.LLM
+    )
 
     async with start_scoring():
         await _wait_for(probe.group_created, 5)
@@ -784,7 +830,7 @@ async def start_brief_summary_schema_violation_fallback(start_scoring, probe, fa
             "key_numbers": [],
         },
     }
-    assert fake_llm.calls == {"BriefSummary": 1}
+    assert fake_llm.calls == {"BriefSummary": 1, "LLMScore": 1}
     assert await probe.pending() == {}
 
 
@@ -1094,7 +1140,7 @@ async def start_brief_summary_salvaged_then_reused(
     [row] = await probe.scores(event_id)
     assert row["scored_aggregation_updated_at"] == T0
     assert _rule_score_output(row) == E1_ADMIN_RULE_SCORE
-    assert fake_llm.calls == {"BriefSummary": 1}
+    assert fake_llm.calls == {"BriefSummary": 1, "LLMScore": 1}
     assert await probe.brief_summary(event_id) == stored
     assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
 
@@ -1130,7 +1176,7 @@ async def start_brief_summary_salvage_store_failed_not_reused(
 
     [row] = await probe.scores(event_id)
     assert row["scored_aggregation_updated_at"] == T0
-    assert fake_llm.calls == {"BriefSummary": 2}
+    assert fake_llm.calls == {"BriefSummary": 2, "LLMScore": 1}
     assert await probe.brief_summary(event_id) == E1_STORED_SUMMARY
     assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
 
@@ -1153,3 +1199,88 @@ async def start_shutdown_does_not_wait_for_brief_summary(
     assert await probe.brief_summary(event_id) is None
     assert await probe.scores(event_id) == []
     assert await probe.pending() == {message_id: 1}
+
+
+# Event LLM scoring.
+async def start_reaggregated_after_summary_not_scored(start_scoring, probe, fake_llm):
+    """An Event re-aggregated once its summary is made keeps the summary, makes no scoring
+    call, gets no score and is not announced; the message is ACKed."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_TEXTS)
+    fake_llm.hooks["BriefSummary"] = functools.partial(
+        probe.reaggregate, event_id, T0 + timedelta(minutes=9)
+    )
+
+    async with start_scoring():
+        await _wait_for(probe.group_created, 5)
+        await probe.add(event_id)
+        await _wait_acked(probe, 1)
+
+    assert await probe.brief_summary(event_id) == E1_STORED_SUMMARY
+    assert fake_llm.calls == {"BriefSummary": 1}
+    assert await probe.scores(event_id) == []
+    assert await probe.scored() == []
+
+
+async def start_scoring_failed_summary_reused(start_scoring, probe, fake_llm):
+    """A failed scoring call keeps the summary and leaves the message pending; the next
+    message for the Event reuses the summary, with no second summary, and is scored."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_TEXTS)
+    fake_llm.errors["LLMScore"] = LLMProviderError("unavailable", category=ErrorCategory.LLM)
+
+    with structlog.testing.capture_logs() as logs:
+        async with start_scoring():
+            await _wait_for(probe.group_created, 5)
+            failed_id = await probe.add(event_id)
+            await _wait_handled(logs, failed_id)
+
+            assert await probe.brief_summary(event_id) == E1_STORED_SUMMARY
+            assert await probe.scores(event_id) == []
+            assert await probe.pending() == {failed_id: 1}
+
+            del fake_llm.errors["LLMScore"]
+            await probe.add(event_id)
+            await _wait_scored_beside(probe, 1, failed_id)
+
+    [row] = await probe.scores(event_id)
+    assert row["stock_impact_score"] == 3.0
+    assert row["llm_fallback"] is False
+    assert row["scored_aggregation_updated_at"] == T0
+    assert fake_llm.calls == {"BriefSummary": 1, "LLMScore": 2}
+    assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
+
+
+@pytest.mark.vertex
+async def start_scoring_real_vertex(start_scoring, probe):
+    """The real Vertex AI summarizes and scores E1: the summary and the score are within the
+    business limits, and the score is fused, stored and announced."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_REAL_TEXTS)
+
+    async with start_scoring(**VERTEX_RETRY_ENV):
+        await _wait_for(probe.group_created, 5)
+        await probe.add(event_id)
+
+        async def scored() -> bool:
+            return len(await probe.scored()) == 1 and not await probe.pending()
+
+        await _wait_for(scored, VERTEX_RETRY_WAIT_S)
+
+    brief_summary = await probe.brief_summary(event_id)
+    assert brief_summary is not None
+    assert brief_summary["fallback"] is False
+    assert 0 < len(brief_summary["output"]["summary_short"]) <= 30
+    assert 0 < len(brief_summary["output"]["summary_full"]) <= 150
+    assert len(brief_summary["output"]["key_numbers"]) <= 3
+    [row] = await probe.scores(event_id)
+    assert -5 <= row["stock_impact_score"] <= 5
+    assert row["direction"] in (1, -1)
+    if row["stock_impact_score"] != 0:
+        assert row["direction"] == (1 if row["stock_impact_score"] > 0 else -1)
+    assert row["abs_final_score"] == pytest.approx(_fused_score(row), abs=1e-6)
+    assert row["llm_fallback"] is False
+    llm_score_detail = json.loads(row["llm_score_detail"])
+    assert llm_score_detail["version"] == "v1.0.0"
+    assert set(llm_score_detail["output"]) == {"stock_impact_score", "adjustment_reason"}
+    assert 0 < len(llm_score_detail["output"]["adjustment_reason"]) <= 80
+    assert _has_cjk(llm_score_detail["output"]["adjustment_reason"])
+    assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
+    assert await probe.pending() == {}

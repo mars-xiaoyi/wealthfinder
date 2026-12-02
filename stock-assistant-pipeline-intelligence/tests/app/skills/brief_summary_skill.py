@@ -62,6 +62,7 @@ def _entity_event(
     hours: int = 0,
     headline: str = "騰訊公布季度業績",
     published: bool = True,
+    stock: Stock = TENCENT,
 ) -> EntityEvent:
     """A stored EntityEvent published hours after SEEN_AT, or stored then without a
     publication time."""
@@ -83,7 +84,7 @@ def _entity_event(
                 entity_summary=entity_summary,
             ),
         ),
-        stock=TENCENT,
+        stock=stock,
         entity_event_id=UUID(int=hours + 1),
         created_at=at,
     )
@@ -187,6 +188,32 @@ async def run_no_secondary_type(adapter, event_type_secondary):
         "【實體信息】\n"
         "股票代碼：00700\n"  # noqa: RUF001
         "公司名稱：騰訊控股\n"  # noqa: RUF001
+        "主要事件類型：EARNINGS\n"  # noqa: RUF001
+        "次要事件類型：無\n"  # noqa: RUF001
+        "\n"
+        "【各文章實體摘要】\n"
+        "- [HKEX] 騰訊公布業績。",
+    )
+
+
+async def run_no_chinese_name(adapter):
+    """A company without a Chinese name is named in English."""
+    _answer(adapter, SUMMARY.model_copy())
+
+    result = await _run(
+        [_entity_event("HKEX", "騰訊公布業績。", stock=Stock("00700", "HKEX", "", "TENCENT"))]
+    )
+
+    assert result == BriefSummaryResult(
+        output=SUMMARY,
+        skill_log=_skill_log(result, InputSummary(1, 7, truncated_by_source_cap=False)),
+    )
+    messages = adapter.generate_structured.await_args.args[0]
+    assert messages[1] == Message(
+        Role.USER,
+        "【實體信息】\n"
+        "股票代碼：00700\n"  # noqa: RUF001
+        "公司名稱：TENCENT\n"  # noqa: RUF001
         "主要事件類型：EARNINGS\n"  # noqa: RUF001
         "次要事件類型：無\n"  # noqa: RUF001
         "\n"
