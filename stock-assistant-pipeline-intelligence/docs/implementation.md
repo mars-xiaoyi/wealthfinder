@@ -561,7 +561,7 @@ class EventTypeScore:
 class ScoringConfig:
     batch_size: int                        # env: SCORING_BATCH_SIZE (default 10)
     batch_timeout_ms: int                  # env: SCORING_BATCH_TIMEOUT_MS (default 5000)
-    max_concurrent: int                    # env: SCORING_MAX_CONCURRENT
+    max_concurrent: int                    # env: SCORING_MAX_CONCURRENT (default 3, as ENTITY_ANALYSIS_MAX_CONCURRENT)
     max_retry: int                         # env: SCORING_MAX_RETRY (default 3)
     source_config_ttl_s: int               # env: SOURCE_CONFIG_TTL_S (default 3600)
     admin_api_url: str                     # env: MWP_ADMIN_API_URL — local dev default: http://localhost:8080
