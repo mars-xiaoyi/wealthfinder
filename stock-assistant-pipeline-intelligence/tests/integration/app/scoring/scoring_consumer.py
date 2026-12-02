@@ -28,6 +28,7 @@ pytestmark = [pytest.mark.live, pytest.mark.timeout(120)]
 
 SCORING_ENV = {
     "SCORING_BATCH_TIMEOUT_MS": "200",
+    "SCORING_MAX_CONCURRENT": "2",
     "REDIS_RECONNECT_INTERVAL_S": "1",
     "TOTAL_ACTIVE_SOURCES_DEFAULT": "4",
 }
@@ -743,15 +744,14 @@ async def start_malformed_messages_dead_lettered(start_scoring, probe, reclaimed
                 await _wait_scored(probe, event_id, 1)
 
     delivery_count = 2 if reclaimed else 1
-    dead_letters = await probe.dead_letters()
+    # A batch's messages are handled concurrently, so their dead letters come in no fixed order.
+    dead_letters = {fields["message_id"]: fields for fields in await probe.dead_letters()}
     assert len(dead_letters) == len(malformed)
-    for dead_letter, message_id, original in zip(
-        dead_letters, malformed_ids, malformed, strict=True
-    ):
-        _assert_dead_letter(dead_letter, message_id, original, delivery_count, started)
-    assert _dead_lettered(logs) == [
+    for message_id, original in zip(malformed_ids, malformed, strict=True):
+        _assert_dead_letter(dead_letters[message_id], message_id, original, delivery_count, started)
+    assert sorted(_dead_lettered(logs)) == sorted(
         ("warning", message_id, delivery_count, "malformed") for message_id in malformed_ids
-    ]
+    )
     assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
     assert await probe.pending() == {}
 
@@ -883,6 +883,34 @@ async def start_brief_summary_llm_failure_left_pending(start_scoring, probe):
     assert await probe.brief_summary(event_id) is None
     assert await probe.scores(event_id) == []
     assert await probe.scored() == []
+
+
+# The concurrency cap against the real Vertex AI.
+LIVE_VERTEX_CAP_ENV = {**VERTEX_RETRY_ENV, "RATE_LIMIT_BACKOFF_S": "3"}
+
+
+@pytest.mark.vertex
+@pytest.mark.timeout(180)
+async def start_concurrency_capped_live_vertex(start_scoring, probe, counting_llm):
+    """Against the real Vertex AI, no more than SCORING_MAX_CONCURRENT calls run at once and the
+    cap is reached; every Event gets its summary and score, a rate-limited one by the reclaim
+    loop."""
+    event_ids = [await probe.seed(E1_CONSTITUENTS, E1_REAL_TEXTS) for _ in range(6)]
+
+    async with start_scoring(**LIVE_VERTEX_CAP_ENV):
+        await _wait_for(probe.group_created, 5)
+        for event_id in event_ids:
+            await probe.add(event_id)
+
+        async def all_scored() -> bool:
+            return len(await probe.scored()) == 6 and not await probe.pending()
+
+        await _wait_for(all_scored, 120)
+
+    for event_id in event_ids:
+        assert await probe.brief_summary(event_id) is not None
+        assert len(await probe.scores(event_id)) == 1
+    assert counting_llm().peak_in_flight == 2
 
 
 # Source weights from Admin. Admin's success answer gives E1 authority 8.0 (HKEX), strength

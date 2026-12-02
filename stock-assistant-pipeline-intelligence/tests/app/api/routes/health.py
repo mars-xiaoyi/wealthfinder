@@ -100,6 +100,7 @@ def config():
         scoring=ScoringConfig(
             batch_size=10,
             batch_timeout_ms=5000,
+            max_concurrent=3,
             max_retry=3,
             consumer_name="sapi-scoring-1",
             source_config_ttl_s=60,

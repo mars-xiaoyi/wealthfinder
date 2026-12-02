@@ -44,6 +44,7 @@ from app.skills.event_scoring_skill import EventLLMScoringInput, EventLLMScoring
 CONFIG = ScoringConfig(
     batch_size=5,
     batch_timeout_ms=200,
+    max_concurrent=2,
     max_retry=3,
     consumer_name="pod-1",
     source_config_ttl_s=60,

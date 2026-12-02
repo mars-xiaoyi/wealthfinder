@@ -28,6 +28,7 @@ SOURCE_WEIGHTS = {"HKEX": 10.0, "MINGPAO": 5.0, "AASTOCKS": 5.0}
 CONFIG = ScoringConfig(
     batch_size=5,
     batch_timeout_ms=200,
+    max_concurrent=2,
     max_retry=3,
     consumer_name="pod-1",
     source_config_ttl_s=60,

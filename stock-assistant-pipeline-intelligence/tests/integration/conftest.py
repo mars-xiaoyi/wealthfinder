@@ -18,12 +18,15 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app import main
 from app.common import hk_stock_list
+from app.llm import vertex_adapter
+from app.llm.adapter import LLMAdapter
 
 POSTGRES_IMAGE = "postgres:16-alpine"
 REDIS_IMAGE = "redis:7-alpine"
@@ -60,6 +63,7 @@ OPTIONAL_ENV = (
     "EVENT_MAX_TIMESPAN_HOURS",
     "SCORING_BATCH_SIZE",
     "SCORING_BATCH_TIMEOUT_MS",
+    "SCORING_MAX_CONCURRENT",
     "SCORING_MAX_RETRY",
     "SOURCE_CONFIG_TTL_S",
     "MWP_ADMIN_API_URL",
@@ -522,6 +526,43 @@ def black_hole_url() -> Iterator[str]:
         sock.bind(("127.0.0.1", 0))
         sock.listen(16)
         yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+
+
+class CountingLLMAdapter(LLMAdapter):
+    """Forwards every call to the real adapter, counting how many run at once."""
+
+    def __init__(self, inner: LLMAdapter) -> None:
+        self._inner = inner
+        self.in_flight = 0
+        self.peak_in_flight = 0
+
+    async def generate_structured(self, messages, output_schema, generation_config):
+        self.in_flight += 1
+        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+        try:
+            return await self._inner.generate_structured(messages, output_schema, generation_config)
+        finally:
+            self.in_flight -= 1
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+
+@pytest.fixture
+def counting_llm(monkeypatch: pytest.MonkeyPatch) -> Callable[[], CountingLLMAdapter]:
+    """Make the app's lifespan register the real Vertex AI adapter behind a CountingLLMAdapter.
+    Returns a getter for it, as it exists only once the app has started."""
+    created: list[CountingLLMAdapter] = []
+    create_real = vertex_adapter.create_llm_adapter
+
+    def create_llm_adapter(config: Any) -> CountingLLMAdapter:
+        counting = CountingLLMAdapter(create_real(config))
+        monkeypatch.setattr(vertex_adapter, "_llm_adapter", counting)
+        created.append(counting)
+        return counting
+
+    monkeypatch.setattr(main, "create_llm_adapter", create_llm_adapter)
+    return lambda: created[0]
 
 
 @pytest.fixture

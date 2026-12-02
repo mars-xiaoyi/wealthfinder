@@ -1,8 +1,12 @@
 import asyncio
+import time
+from collections.abc import Sequence
 from uuid import UUID
 
 from app.common.errors import SAPIError
 from app.config import RedisConfig, ScoringConfig
+from app.entity_analysis.worker_pool import WorkerPool
+from app.llm.errors import LLMRateLimitError
 from app.logger import get_logger
 from app.redis.errors import REDIS_UNREACHABLE
 from app.redis.stream_client import (
@@ -31,9 +35,12 @@ def _get_valid_event_id(message: StreamMessage) -> UUID | None:
 class ScoringConsumer:
     """Consumes stream:event_aggregated and scores each Event."""
 
-    def __init__(self, config: ScoringConfig, redis_config: RedisConfig) -> None:
+    def __init__(
+        self, worker_pool: WorkerPool, config: ScoringConfig, redis_config: RedisConfig
+    ) -> None:
         self._service = get_scoring_service()
         self._redis_stream = get_redis_stream_client()
+        self._worker_pool = worker_pool
         self._config = config
         self._reconnect_interval_s = redis_config.reconnect_interval_s
         self._claim_timeout_ms = redis_config.stream_claim_timeout_ms
@@ -49,7 +56,7 @@ class ScoringConsumer:
             group.create_task(self._reclaim_loop())
 
     async def _consumer_loop(self) -> None:
-        """Route every message of the stream until cancelled, riding out periods when the
+        """Read batches and route each message until cancelled, riding out periods when the
         stream Redis is unreachable."""
         while True:
             try:
@@ -60,10 +67,10 @@ class ScoringConsumer:
                     count=self._config.batch_size,
                     block_ms=self._config.batch_timeout_ms,
                 )
-                for message in messages:
-                    await self._route(message)
+                if messages:
+                    await self._route_batch(messages)
             except REDIS_UNREACHABLE:
-                # Any unrouted rest of the batch stays pending, un-ACKed.
+                # A message whose ACK failed stays pending, un-ACKed.
                 logger.warning(
                     "scoring_redis_stream_unreachable",
                     retry_in_s=self._reconnect_interval_s,
@@ -83,8 +90,8 @@ class ScoringConsumer:
                     min_idle_ms=self._claim_timeout_ms,
                     count=self._config.batch_size,
                 )
-                for message in messages:
-                    await self._route(message)
+                if messages:
+                    await self._route_batch(messages)
             except REDIS_UNREACHABLE:
                 logger.warning(
                     "scoring_redis_stream_unreachable",
@@ -93,6 +100,24 @@ class ScoringConsumer:
                 )
             except Exception:
                 logger.warning("scoring_reclaim_sweep_failed", exc_info=True)
+
+    async def _route_batch(self, messages: Sequence[StreamMessage]) -> None:
+        """Route every message of a batch concurrently, returning once all are done. Error
+        raised when the stream Redis stopped a message's handling."""
+        start = time.perf_counter()
+        results = await asyncio.gather(
+            *(self._route(message) for message in messages), return_exceptions=True
+        )
+        logger.info(
+            "Scoring: batch completed",
+            batch_size=len(messages),
+            latency_ms=int((time.perf_counter() - start) * 1000),
+        )
+        # Every other failure was already handled per message, so only a stream Redis error
+        # comes back here, once the whole batch is done.
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def _route(self, message: StreamMessage) -> None:
         """Skip a message whose Event is already being scored, dead-letter one that is malformed
@@ -104,7 +129,8 @@ class ScoringConsumer:
                 await self._push_dead_letter(message, DeadLetterReason.MALFORMED)
                 return
             # Ahead of the retry check, so a message whose Event is still being scored is
-            # never dead-lettered. No await between this check and the insert below.
+            # never dead-lettered. No await between this check and the insert below. An Event
+            # waiting for a worker slot counts as being scored.
             if event_id in self._in_process:
                 return
             if (
@@ -115,7 +141,7 @@ class ScoringConsumer:
                 return
             self._in_process.add(event_id)
             try:
-                await self._process_one(event_id, message.id)
+                await self._worker_pool.dispatch(lambda: self._process_one(event_id, message.id))
             finally:
                 self._in_process.discard(event_id)
         except REDIS_UNREACHABLE:
@@ -134,7 +160,9 @@ class ScoringConsumer:
         )
 
     async def _process_one(self, event_id: UUID, message_id: str) -> None:
-        """Score the Event. Error raised when the stream Redis is unreachable."""
+        """Score the Event and ACK its message. A failed scoring leaves the message un-ACKed; a
+        rate-limited one also pauses the layer's new work. Error raised when the stream Redis is
+        unreachable."""
         try:
             await self._service.score_event(event_id)
             await self._redis_stream.ack(
@@ -143,6 +171,8 @@ class ScoringConsumer:
         except REDIS_UNREACHABLE:
             raise
         except SAPIError as exc:
+            if isinstance(exc, LLMRateLimitError):
+                self._worker_pool.trigger_backoff()
             logger.log(
                 exc.log_level,
                 exc.dev_message,
