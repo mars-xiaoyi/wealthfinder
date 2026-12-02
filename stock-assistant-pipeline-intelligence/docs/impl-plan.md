@@ -647,7 +647,7 @@ This document does not introduce new design — every ticket below implements so
 - `input_from_fallback` is the summary's fallback flag (a reused summary's too), recorded in the skill log, not used in the prompt.
 - Direction is `sign(stock_impact_score)`, or the sign of `weighted_signed_score` whenever it's 0; `llm_score_detail` carries `SCORING_SKILL_VERSION`; `llm_fallback` is persisted from the result.
 - An Event re-aggregated after its summary is stored makes no EventScoringSkill call (step 6), and ACKs.
-- A rate-limit/provider/auth failure leaves the message un-ACKed and the loop continues; `event_scoring_completed` is logged only for a stored score, and a stale Event logs `scoring_stale`.
+- A rate-limit/provider/auth failure logs `event_scoring_completed`, leaves the message un-ACKed, and the loop continues; a stale Event logs `scoring_stale`.
 - Unit-tested with a fake `LLMAdapter` and fake repositories.
 - Integration pass against live Vertex AI with the spike's Events, through `score_event()`.
 **Docs:** impl.md §7.1, §8, §8.1, §8.4, §8.5, §8.6, §13.1, §13.4; design.md §5.7, §5.9, §9.6, §9.7, §9.8.

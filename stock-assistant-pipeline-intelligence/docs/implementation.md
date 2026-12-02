@@ -2678,7 +2678,7 @@ All three Skills catch the typed LLM exceptions internally and return a typed re
 
 ### 8.6 Skill Completion Log Events
 
-Each Skill builds a structured completion-log record into its result on every invocation (success, fallback, or `failure_reason` set); the calling Service logs it from `result.skill_log` via `app/logger.py`. `EntityAnalysisService` (§11.1) logs `entity_analysis_completed`, and `ScoringService` (§13) logs `brief_summary_completed`/`event_scoring_completed` — the latter only once the score is stored (§13.1 step 10). Field specs are each Skill's `*SkillLog` dataclass (§8.2–§8.4), sharing `LlmCallMetric`/`LlmErrorEntry` (§8.1); rationale: system-design.md §9.8. `lookup_stock` (§4.2) logs its own `lookup_stock_completed` independently.
+Each Skill builds a structured completion-log record into its result on every invocation (success, fallback, or `failure_reason` set); the calling Service logs it from `result.skill_log` via `app/logger.py`. `EntityAnalysisService` (§11.1) logs `entity_analysis_completed`, and `ScoringService` (§13) logs `brief_summary_completed`/`event_scoring_completed`, each right after its Skill's result returns (§13.1 steps 4, 7). Field specs are each Skill's `*SkillLog` dataclass (§8.2–§8.4), sharing `LlmCallMetric`/`LlmErrorEntry` (§8.1); rationale: system-design.md §9.8. `lookup_stock` (§4.2) logs its own `lookup_stock_completed` independently.
 
 ---
 
@@ -4476,17 +4476,16 @@ Purpose : 1. event = await self._event_repo.fetch_event(event_id) (§10.2).
                and re-raise, rather than holding up shutdown for an LLM call.
           4. (Not reused only.) result = await brief_task — picks up whatever step 2 already
              finished (the common case) or finishes waiting for it now.
-             result.failure_reason set: log brief_summary_completed
-             (entity_event_ids doesn't apply here — see §8.6); raise
-             result.failure_reason — same as find_entity_events() (§11.1).
+             Log brief_summary_completed at once, whatever the outcome
+             (entity_event_ids doesn't apply here — see §8.6).
+             result.failure_reason set: raise result.failure_reason — same as
+             find_entity_events() (§11.1).
              On success: brief_summary = VersionedMetadata(version=result.skill_log.skill_version,
              output=result.output) — result.output (a BriefSummary) wrapped
              as-is, no field-by-field conversion (§3.3);
              brief_from_fallback = result.skill_log.fallback.
           5. (Not reused only.) self._event_repo.update_brief_summary(event_id, brief_summary,
-             expected, brief_from_fallback) (§10.2); log brief_summary_completed — unconditional: the
-             Skill genuinely succeeded (step 4), independent of whatever
-             staleness turns out to be true next.
+             expected, brief_from_fallback) (§10.2).
           6. _is_stale(event_id, expected) (§13.4)? log info scoring_stale; return
              (ACKed the same as success, §13.2 — nothing further to do). Positioned here,
              not before step 5, so this checkpoint protects what actually
@@ -4496,10 +4495,10 @@ Purpose : 1. event = await self._event_repo.fetch_event(event_id) (§10.2).
              constituent_entity_events[0].stock, brief_summary,
              brief_from_fallback)).run() — fresh instance per call (§8.4); every
              constituent shares the Event's stock_code (§12.3), so [0] is fine.
-             scored_at = datetime.now(timezone.utc), captured as soon as run() returns.
+             scored_at = datetime.now(timezone.utc), captured as soon as run() returns;
+             log event_scoring_completed at once, whatever the outcome.
           8. EventLLMScoringSkill's result.failure_reason set: raise
-             result.failure_reason — logged by ScoringConsumer (§13.2), like any
-             LLMError; no event_scoring_completed, since no score is stored.
+             result.failure_reason.
           9. _is_stale(event_id, expected) again? log info scoring_stale; return.
           10. _score_fusion(rule_score_detail.output, result2.output, sentiment_agg)
               (§13.4) — unwrapping .output here since _score_fusion() (design
@@ -4512,8 +4511,7 @@ Purpose : 1. event = await self._event_repo.fetch_event(event_id) (§10.2).
               persist_score_if_not_stale());
               self._event_score_repo.persist_score_if_not_stale(score, expected)
               (§10.3). None (stale): log info scoring_stale; return. EventScore
-              (scored): log event_scoring_completed — only a stored score is
-              logged as completed; publish stream:event_scored, then return.
+              (scored): publish stream:event_scored, then return.
           Steps 1 onward have no outer try/except of their own — an
           unanticipated bug propagates uncaught to ScoringConsumer's own
           outer except Exception (see callout below), same split as

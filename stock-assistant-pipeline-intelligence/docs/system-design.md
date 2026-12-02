@@ -933,7 +933,7 @@ All three Skills' log events share a common shape — per-call LLM metrics (`llm
 
 **`brief_summary_completed`** — emitted by BriefSummarySkill on completion (success or fallback). Business key: `event_id`.
 
-**`event_scoring_completed`** — emitted once the Event's score (success or fallback) is stored; a score skipped or discarded because the Event changed logs `scoring_stale` instead, and a failed call is logged as its error. Business key: `event_id`.
+**`event_scoring_completed`** — emitted by EventScoringSkill on completion (success or fallback). Business key: `event_id`. A score skipped or discarded because the Event changed also logs `scoring_stale`.
 
 **How the future monitoring Service uses these logs:**
 
