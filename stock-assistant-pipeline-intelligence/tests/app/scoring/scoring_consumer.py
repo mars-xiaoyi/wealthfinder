@@ -11,6 +11,13 @@ from app.common.error_categories import ErrorCategory
 from app.common.errors import ServiceUnavailableError
 from app.config import RedisConfig, ScoringConfig
 from app.db.errors import DatabaseError
+from app.entity_analysis.worker_pool import WorkerPool
+from app.llm.errors import (
+    LLMAuthenticationError,
+    LLMProviderError,
+    LLMRateLimitError,
+    LLMSchemaViolationError,
+)
 from app.redis import stream_client as stream_client_module
 from app.redis.stream_client import ReclaimedMessage, RedisStreamClient, StreamMessage
 from app.scoring import scoring_service as scoring_service_module
@@ -23,6 +30,7 @@ pytestmark = [pytest.mark.timeout(5)]
 CONFIG = ScoringConfig(
     batch_size=5,
     batch_timeout_ms=200,
+    max_concurrent=2,
     max_retry=3,
     consumer_name="pod-1",
     source_config_ttl_s=60,
@@ -39,12 +47,15 @@ REDIS_CONFIG = RedisConfig(
 CLAIM_SLEEP_S = REDIS_CONFIG.stream_claim_timeout_ms / 1000
 ID_A = UUID("00000000-0000-0000-0000-0000000000e1")
 ID_B = UUID("00000000-0000-0000-0000-0000000000e2")
+ID_C = UUID("00000000-0000-0000-0000-0000000000e3")
 MESSAGE_A = StreamMessage(id="1-0", fields={"event_id": str(ID_A), "v": "1"})
 MESSAGE_B = StreamMessage(id="2-0", fields={"event_id": str(ID_B), "v": "1"})
+MESSAGE_C = StreamMessage(id="4-0", fields={"event_id": str(ID_C), "v": "1"})
 # A later delivery of A's Event, as a separate stream entry.
 MESSAGE_A2 = StreamMessage(id="3-0", fields={"event_id": str(ID_A), "v": "1"})
 RECLAIMED_MSG_A = ReclaimedMessage(id=MESSAGE_A.id, fields=MESSAGE_A.fields, delivery_count=2)
 RECLAIMED_MSG_B = ReclaimedMessage(id=MESSAGE_B.id, fields=MESSAGE_B.fields, delivery_count=2)
+RECLAIMED_MSG_C = ReclaimedMessage(id=MESSAGE_C.id, fields=MESSAGE_C.fields, delivery_count=2)
 MALFORMED_FIELDS = [
     pytest.param({"v": "1"}, id="missing_event_id"),
     pytest.param({"event_id": "not-a-uuid", "v": "1"}, id="invalid_event_id"),
@@ -65,6 +76,10 @@ def service(monkeypatch):
     scoring_service = AsyncMock(spec=ScoringService)
     monkeypatch.setattr(scoring_service_module, "_scoring_service", scoring_service)
     return scoring_service
+
+
+def _new_consumer() -> ScoringConsumer:
+    return ScoringConsumer(WorkerPool("scoring", 2, 60), CONFIG, REDIS_CONFIG)
 
 
 def _side_effect(results: list[object]) -> Callable[..., Awaitable[object]]:
@@ -92,7 +107,7 @@ async def _run(
     redis_stream.read_from.side_effect = _side_effect(batches)
     redis_stream.autoclaim.side_effect = _side_effect(claims or [])
     with mock.patch("asyncio.sleep", new=AsyncMock()) as sleep:
-        await ScoringConsumer(CONFIG, REDIS_CONFIG).start()
+        await _new_consumer().start()
     return sleep
 
 
@@ -131,7 +146,7 @@ def _scored_ids(service: AsyncMock) -> list[UUID]:
 
 
 async def start_success(redis_stream, service):
-    """Each message's Event is scored in stream order, and the message ACKed once it is."""
+    """Each message's Event is scored, and the message ACKed once it is."""
     sleep = await _run(redis_stream, [[MESSAGE_A, MESSAGE_B], []], [[]])
 
     redis_stream.create_group_if_not_exists.assert_awaited_once_with(
@@ -240,23 +255,34 @@ async def start_reclaimed_scored(redis_stream, service):
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("error", "backoffs"),
     [
+        pytest.param(LLMRateLimitError("429", category=ErrorCategory.LLM), 1, id="rate_limit"),
+        pytest.param(LLMProviderError("503", category=ErrorCategory.LLM), 0, id="llm_provider"),
+        pytest.param(
+            LLMAuthenticationError("403", category=ErrorCategory.LLM), 0, id="llm_authentication"
+        ),
+        pytest.param(
+            LLMSchemaViolationError("bad JSON", category=ErrorCategory.LLM), 0, id="llm_schema"
+        ),
         pytest.param(
             ServiceUnavailableError("DB connection error", category=ErrorCategory.DB),
+            0,
             id="database_unreachable",
         ),
-        pytest.param(DatabaseError("DB error", category=ErrorCategory.DB), id="database"),
-        pytest.param(RuntimeError("bug"), id="unexpected"),
+        pytest.param(DatabaseError("DB error", category=ErrorCategory.DB), 0, id="database"),
+        pytest.param(RuntimeError("bug"), 0, id="unexpected"),
     ],
 )
-async def start_score_failed(redis_stream, service, error):
+async def start_score_failed(redis_stream, service, error, backoffs):
     """A failed scoring leaves its message un-ACKed while the rest of the batch carries on,
-    and a redelivery is scored again."""
+    and a redelivery is scored again. Only a rate limit also pauses the layer's new work."""
     service.score_event.side_effect = [error, None, None]
 
-    sleep = await _run(redis_stream, [[MESSAGE_A, MESSAGE_B], [MESSAGE_A2]])
+    with mock.patch.object(WorkerPool, "trigger_backoff", autospec=True) as trigger_backoff:
+        sleep = await _run(redis_stream, [[MESSAGE_A, MESSAGE_B], [MESSAGE_A2]])
 
+    assert trigger_backoff.call_args_list == [mock.call(mock.ANY)] * backoffs
     assert _scored_ids(service) == [ID_A, ID_B, ID_A]
     assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_B), _ack_call(MESSAGE_A2)]
     assert sleep.await_args_list == [mock.call(CLAIM_SLEEP_S)]
@@ -282,17 +308,22 @@ async def start_redis_unreachable_on_read(redis_stream, service, error):
 
 
 async def start_redis_unreachable_on_ack(redis_stream, service):
-    """A failed ACK goes through the same retry, leaving the rest of its batch pending, and a
-    redelivery is scored again."""
-    redis_stream.ack.side_effect = [redis.exceptions.ConnectionError("down"), None]
+    """A failed ACK goes through the same retry once the rest of its batch is done, retrying
+    once however many of the batch's ACKs failed, and a redelivery is scored again."""
+    error = redis.exceptions.ConnectionError("down")
+    redis_stream.ack.side_effect = [error, error, None]
 
     sleep = await _run(redis_stream, [[MESSAGE_A, MESSAGE_B], [MESSAGE_A2]])
 
     assert sorted(call.args[0] for call in sleep.await_args_list) == sorted(
         [REDIS_CONFIG.reconnect_interval_s, CLAIM_SLEEP_S]
     )
-    assert _scored_ids(service) == [ID_A, ID_A]
-    assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_A), _ack_call(MESSAGE_A2)]
+    assert _scored_ids(service) == [ID_A, ID_B, ID_A]
+    assert redis_stream.ack.await_args_list == [
+        _ack_call(MESSAGE_A),
+        _ack_call(MESSAGE_B),
+        _ack_call(MESSAGE_A2),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -334,7 +365,7 @@ async def start_loop_failure_stops_layer(redis_stream, service):
     redis_stream.read_from.side_effect = read
     redis_stream.autoclaim.side_effect = claim
     with mock.patch("asyncio.sleep", new=AsyncMock()), pytest.raises(ExceptionGroup) as raised:
-        await ScoringConsumer(CONFIG, REDIS_CONFIG).start()
+        await _new_consumer().start()
 
     assert raised.value.exceptions == (error,)
     assert stopped == ["reclaim_loop"]
@@ -366,7 +397,7 @@ async def start_cancelled(redis_stream, service):
     service.score_event.side_effect = hold
     redis_stream.read_from.side_effect = _side_effect([[MESSAGE_A]])
     redis_stream.autoclaim.side_effect = claim
-    consumer = ScoringConsumer(CONFIG, REDIS_CONFIG)
+    consumer = _new_consumer()
     with mock.patch("asyncio.sleep", new=AsyncMock()):
         task = asyncio.create_task(consumer.start())
         await scoring.wait()
@@ -383,3 +414,111 @@ async def start_cancelled(redis_stream, service):
     assert sorted(stopped) == ["consumer_loop", "reclaim_loop"]
     assert _scored_ids(service) == [ID_A, ID_A]
     assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_A2)]
+
+
+async def start_batch_scored_concurrently(redis_stream, service):
+    """A batch's Events are scored at the same time, and the next read waits until all of
+    them are done."""
+    b_started = asyncio.Event()
+    scored: list[UUID] = []
+
+    async def score(event_id: UUID) -> None:
+        if event_id == ID_A:
+            await asyncio.wait_for(b_started.wait(), timeout=1)
+        else:
+            b_started.set()
+        scored.append(event_id)
+
+    scored_at_read: list[list[UUID]] = []
+
+    async def read(*_args: object, **_kwargs: object) -> list[StreamMessage]:
+        scored_at_read.append(list(scored))
+        if len(scored_at_read) == 1:
+            return [MESSAGE_A, MESSAGE_B]
+        raise asyncio.CancelledError
+
+    service.score_event.side_effect = score
+    redis_stream.read_from.side_effect = read
+    redis_stream.autoclaim.side_effect = asyncio.CancelledError()
+    with mock.patch("asyncio.sleep", new=AsyncMock()):
+        await _new_consumer().start()
+
+    assert scored_at_read == [[], [ID_B, ID_A]]
+    assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_B), _ack_call(MESSAGE_A)]
+
+
+async def start_event_waiting_for_slot_in_flight(redis_stream, service):
+    """An Event waiting for a free worker slot counts as being scored: a reclaimed copy of its
+    message is skipped, and the Event is scored once."""
+    scoring = asyncio.Event()
+    release = asyncio.Event()
+
+    async def score(event_id: UUID) -> None:
+        if event_id in (ID_A, ID_B):
+            if service.score_event.await_count == 2:
+                scoring.set()
+            await release.wait()
+
+    async def claim(*_args: object, **_kwargs: object) -> list[ReclaimedMessage]:
+        if redis_stream.autoclaim.await_count == 1:
+            await scoring.wait()
+            return [RECLAIMED_MSG_C]
+        release.set()
+        raise asyncio.CancelledError
+
+    service.score_event.side_effect = score
+    redis_stream.read_from.side_effect = [
+        [MESSAGE_A, MESSAGE_B, MESSAGE_C],
+        asyncio.CancelledError(),
+    ]
+    redis_stream.autoclaim.side_effect = claim
+    with mock.patch("asyncio.sleep", new=AsyncMock()):
+        await _new_consumer().start()
+
+    assert _scored_ids(service) == [ID_A, ID_B, ID_C]
+    assert redis_stream.ack.await_args_list == [
+        _ack_call(MESSAGE_A),
+        _ack_call(MESSAGE_B),
+        _ack_call(MESSAGE_C),
+    ]
+    redis_stream.dead_letter.assert_not_awaited()
+
+
+async def start_loops_share_worker_pool(redis_stream, service):
+    """The consumer loop and the reclaim loop share one cap: a reclaimed message waits for a
+    slot while the read batch holds every slot."""
+    running = 0
+    peak = 0
+    batch_running = asyncio.Event()
+    release = asyncio.Event()
+
+    async def score(event_id: UUID) -> None:
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        if running == 2:
+            batch_running.set()
+        if event_id != ID_C:
+            await release.wait()
+        running -= 1
+
+    async def claim(*_args: object, **_kwargs: object) -> list[ReclaimedMessage]:
+        if redis_stream.autoclaim.await_count == 1:
+            await batch_running.wait()
+            asyncio.get_running_loop().call_soon(release.set)
+            return [RECLAIMED_MSG_C]
+        raise asyncio.CancelledError
+
+    service.score_event.side_effect = score
+    redis_stream.read_from.side_effect = [[MESSAGE_A, MESSAGE_B], asyncio.CancelledError()]
+    redis_stream.autoclaim.side_effect = claim
+    with mock.patch("asyncio.sleep", new=AsyncMock()):
+        await _new_consumer().start()
+
+    assert peak == 2
+    assert _scored_ids(service) == [ID_A, ID_B, ID_C]
+    assert redis_stream.ack.await_args_list == [
+        _ack_call(MESSAGE_A),
+        _ack_call(MESSAGE_B),
+        _ack_call(MESSAGE_C),
+    ]

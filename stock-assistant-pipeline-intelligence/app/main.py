@@ -80,8 +80,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # layers have stopped and before the clients they use close.
         resources.push_async_callback(aggregation_service.close)
         aggregation_consumer = AggregationConsumer(config.aggregation, config.redis, config.db)
+        scoring_worker_pool = WorkerPool(
+            Layer.SCORING, config.scoring.max_concurrent, config.llm.rate_limit_backoff_s
+        )
         create_scoring_service(config.scoring)
-        scoring_consumer = ScoringConsumer(config.scoring, config.redis)
+        scoring_consumer = ScoringConsumer(scoring_worker_pool, config.scoring, config.redis)
 
         layer_tasks: dict[Layer, asyncio.Task[None]] = {}
         shutting_down = False

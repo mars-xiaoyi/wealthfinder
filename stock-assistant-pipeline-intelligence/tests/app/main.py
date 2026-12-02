@@ -68,6 +68,7 @@ CONFIG = AppConfig(
     scoring=ScoringConfig(
         batch_size=10,
         batch_timeout_ms=5000,
+        max_concurrent=2,
         max_retry=3,
         consumer_name="sapi-scoring-1",
         source_config_ttl_s=60,
@@ -76,6 +77,10 @@ CONFIG = AppConfig(
         event_type_score=[],
     ),
 )
+
+# Distinct pools, so each consumer can be checked to get its own.
+ENTITY_ANALYSIS_POOL = object()
+SCORING_POOL = object()
 
 
 @pytest.fixture(autouse=True)
@@ -135,7 +140,7 @@ def infra():
     scoring_consumer_cls = MagicMock(
         return_value=MagicMock(start=_consume_until_cancelled("scoring_consumer"))
     )
-    worker_pool_cls = MagicMock()
+    worker_pool_cls = MagicMock(side_effect=[ENTITY_ANALYSIS_POOL, SCORING_POOL])
     calls.attach_mock(create_db, "create_db_client")
     calls.attach_mock(create_stream, "create_stream_client")
     calls.attach_mock(create_state, "create_state_client")
@@ -204,6 +209,7 @@ STARTUP_CALLS = [
     "CleanedNewsConsumer",
     "create_aggregation_service",
     "AggregationConsumer",
+    "WorkerPool",
     "create_scoring_service",
     "ScoringConsumer",
     "consumer_started",
@@ -244,9 +250,12 @@ async def lifespan(infra):
         infra.create_event_repository.assert_called_once_with()
         infra.refresh_hk_stock_list.assert_awaited_once_with()
         infra.create_entity_analysis_service.assert_called_once_with(CONFIG.entity_analysis)
-        infra.WorkerPool.assert_called_once_with("entity_analysis", 3, 60)
+        assert infra.WorkerPool.call_args_list == [
+            mock.call("entity_analysis", 3, 60),
+            mock.call("scoring", 2, 60),
+        ]
         infra.CleanedNewsConsumer.assert_called_once_with(
-            infra.WorkerPool.return_value, CONFIG.entity_analysis, CONFIG.redis
+            ENTITY_ANALYSIS_POOL, CONFIG.entity_analysis, CONFIG.redis
         )
         infra.create_event_aggregation_store.assert_called_once_with()
         infra.create_aggregation_service.assert_called_once_with(CONFIG.aggregation)
@@ -254,7 +263,7 @@ async def lifespan(infra):
             CONFIG.aggregation, CONFIG.redis, CONFIG.db
         )
         infra.create_scoring_service.assert_called_once_with(CONFIG.scoring)
-        infra.ScoringConsumer.assert_called_once_with(CONFIG.scoring, CONFIG.redis)
+        infra.ScoringConsumer.assert_called_once_with(SCORING_POOL, CONFIG.scoring, CONFIG.redis)
 
         layer_tasks = layer_tasks_module.get_layer_tasks()
         assert set(layer_tasks) == {"entity_analysis", "aggregation", "scoring"}
