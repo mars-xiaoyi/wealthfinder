@@ -307,14 +307,22 @@ SUMMARY = BriefSummary(
 
 class FakeLLMAdapter(LLMAdapter):
     """Stands in for Vertex AI: a BriefSummary call answers SUMMARY, or raises error when it
-    is set. calls counts the calls per output schema name."""
+    is set. calls counts the calls per output schema name; started is set once a call starts.
+    A call waits for release when it is set, then for delay_s, before answering."""
 
     def __init__(self) -> None:
         self.error: LLMError | None = None
         self.calls: collections.Counter[str] = collections.Counter()
+        self.started = asyncio.Event()
+        self.release: asyncio.Event | None = None
+        self.delay_s = 0.0
 
     async def generate_structured(self, messages, output_schema, generation_config):
         self.calls[output_schema.__name__] += 1
+        self.started.set()
+        if self.release is not None:
+            await self.release.wait()
+        await asyncio.sleep(self.delay_s)
         if self.error is not None:
             raise self.error
         return StructuredLLMResponse(
@@ -998,3 +1006,150 @@ async def start_source_weights_refresh_replaces_config(start_scoring, probe, stu
     assert _rule_score_output(row)["source_authority_score"] == pytest.approx(5.5, abs=1e-6)
     assert stub_admin.requests == 2
     assert await probe.pending() == {}
+
+
+# Brief summary salvage and reuse.
+# E1's summary as stored for T0 from the fake's answer.
+E1_STORED_SUMMARY = {
+    "version": "v1.0.0",
+    "aggregation_updated_at": "2026-09-08T03:00:00+00:00",
+    "fallback": False,
+    "output": {
+        "summary_short": "騰訊業績超預期",
+        "summary_full": "騰訊季度收入按年增長，盈利勝預期。",  # noqa: RUF001
+        "key_numbers": ["收入增長 12%"],
+    },
+}
+
+
+class StateRedisUser:
+    """A state Redis user the app can connect as (url), so a case can deny it HLEN alone while
+    every other command keeps working."""
+
+    def __init__(self, infra: Infra, state: redis.asyncio.Redis) -> None:
+        self.url = f"redis://sapi_test:pw@127.0.0.1:{infra.redis_state.port}/0"
+        self._state = state
+
+    async def deny_hlen(self) -> None:
+        await self._state.execute_command("ACL", "SETUSER", "sapi_test", "-hlen")
+
+    async def allow_hlen(self) -> None:
+        await self._state.execute_command("ACL", "SETUSER", "sapi_test", "+hlen")
+
+
+@pytest.fixture
+async def state_user(infra: Infra) -> AsyncIterator[StateRedisUser]:
+    state = redis.asyncio.Redis.from_url(f"redis://127.0.0.1:{infra.redis_state.port}/0")
+    await state.execute_command("ACL", "SETUSER", "sapi_test", "on", ">pw", "~*", "&*", "+@all")
+    yield StateRedisUser(infra, state)
+    await state.execute_command("ACL", "DELUSER", "sapi_test")
+    await state.aclose()
+
+
+async def _wait_handled(logs: list[MutableMapping[str, Any]], message_id: str) -> None:
+    """Wait until the layer has logged the outcome of the message's failed handling."""
+
+    async def handled() -> bool:
+        return any(log.get("message_id") == message_id for log in logs)
+
+    await _wait_for(handled, 30)
+
+
+async def _wait_scored_beside(probe: ScoringProbe, count: int, pending_id: str) -> None:
+    """Wait until stream:event_scored holds count entries and only pending_id is pending."""
+
+    async def scored() -> bool:
+        return len(await probe.scored()) == count and await probe.pending() == {pending_id: 1}
+
+    await _wait_for(scored, 10)
+
+
+async def start_brief_summary_salvaged_then_reused(
+    start_scoring, probe, fake_llm, stub_admin, state_user
+):
+    """When the active sources can't be counted while E1 is summarized, the summary is still
+    stored and the message left pending; the next message for E1 reuses it, with no second
+    summary, and is scored."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_TEXTS)
+    fake_llm.delay_s = 0.3
+    await state_user.deny_hlen()
+
+    with structlog.testing.capture_logs() as logs:
+        async with start_scoring(
+            **ADMIN_ENV, MWP_ADMIN_API_URL=stub_admin.url, REDIS_STATE_URL=state_user.url
+        ):
+            await _wait_for(probe.group_created, 5)
+            failed_id = await probe.add(event_id)
+            await _wait_handled(logs, failed_id)
+
+            stored = await probe.brief_summary(event_id)
+            assert stored == E1_STORED_SUMMARY
+            assert await probe.scores(event_id) == []
+            assert await probe.pending() == {failed_id: 1}
+
+            await state_user.allow_hlen()
+            await probe.add(event_id)
+            await _wait_scored_beside(probe, 1, failed_id)
+
+    [row] = await probe.scores(event_id)
+    assert row["scored_aggregation_updated_at"] == T0
+    assert _rule_score_output(row) == E1_ADMIN_RULE_SCORE
+    assert fake_llm.calls == {"BriefSummary": 1}
+    assert await probe.brief_summary(event_id) == stored
+    assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
+
+
+async def start_brief_summary_salvage_store_failed_not_reused(
+    start_scoring, probe, fake_llm, stub_admin, state_user, infra
+):
+    """When the salvaged summary can't be stored (Postgres down), nothing is left to reuse:
+    the message stays pending, and the next message for the Event summarizes it again and is
+    scored."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_TEXTS)
+    fake_llm.release = asyncio.Event()
+    await state_user.deny_hlen()
+
+    with structlog.testing.capture_logs() as logs:
+        async with start_scoring(
+            **ADMIN_ENV, MWP_ADMIN_API_URL=stub_admin.url, REDIS_STATE_URL=state_user.url
+        ):
+            await _wait_for(probe.group_created, 5)
+            failed_id = await probe.add(event_id)
+            await asyncio.wait_for(fake_llm.started.wait(), 10)
+            infra.postgres.stop()
+            fake_llm.release.set()
+            await _wait_handled(logs, failed_id)
+
+            assert await probe.pending() == {failed_id: 1}
+
+            infra.postgres.restore()
+            assert await probe.brief_summary(event_id) is None
+            await state_user.allow_hlen()
+            await probe.add(event_id)
+            await _wait_scored_beside(probe, 1, failed_id)
+
+    [row] = await probe.scores(event_id)
+    assert row["scored_aggregation_updated_at"] == T0
+    assert fake_llm.calls == {"BriefSummary": 2}
+    assert await probe.brief_summary(event_id) == E1_STORED_SUMMARY
+    assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
+
+
+async def start_shutdown_does_not_wait_for_brief_summary(
+    start_scoring, probe, fake_llm, stub_admin
+):
+    """Shutting down while an Event is being summarized stops at once: nothing is stored and
+    the message stays pending."""
+    event_id = await probe.seed(E1_CONSTITUENTS, E1_TEXTS)
+    fake_llm.release = asyncio.Event()  # never set: the summary never answers
+
+    async with start_scoring(**ADMIN_ENV, MWP_ADMIN_API_URL=stub_admin.url):
+        await _wait_for(probe.group_created, 5)
+        message_id = await probe.add(event_id)
+        await asyncio.wait_for(fake_llm.started.wait(), 10)
+        shutdown_started = time.monotonic()
+
+    assert time.monotonic() - shutdown_started < 5
+    assert await probe.brief_summary(event_id) is None
+    assert await probe.scores(event_id) == []
+    assert await probe.pending() == {message_id: 1}
