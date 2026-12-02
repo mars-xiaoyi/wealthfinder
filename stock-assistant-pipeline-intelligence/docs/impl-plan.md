@@ -743,8 +743,8 @@ This document does not introduce new design — every ticket below implements so
 - `app/persistent/event_score_repository.py`: `fetch_scores()` — the keyset-paginated full fetch only (`event_ids=None`) (§10.3).
 - `app/persistent/event_repository.py`: `fetch_events()`, in chunks of `CACHE_FULL_FETCH_PAGE_SIZE` (§10.2).
 - `app/cache/recency.py`: `apply_recency()`, `ranking_key()` (§14.3).
-- `app/cache/cache_service.py`: `CacheEventDetail`, `CacheLLMScoreDetail`, `CacheScoreDetail`, `CacheRecord` with `to_dict()` only; `CacheService` + singleton — `build_initial_version()`, `_build_full()`, `_to_cache_record()`, `_write_new_version()` (UTF-8 JSON via `ensure_ascii=False`) (§14.1, §14.5).
-- `app/main.py`: `create_cache_store()`, `create_cache_service()`, and the startup call, logging CRITICAL `cache_startup_build_failed` and continuing on failure (§16).
+- `app/cache/cache_service.py`: `CacheEventDetail`, `CacheLLMScoreDetail`, `CacheScoreDetail`, `CacheRecord` with `to_dict()` only; `Candidate`, `_build_candidate_records()`, `_incremental_merge()`; `CacheService` + singleton — `build_initial_version()`, `_build_full()`, `_to_cache_record()`, `_write_new_version()` (UTF-8 JSON via `ensure_ascii=False`) (§14.1, §14.3, §14.4, §14.5).
+- `app/main.py`: `create_cache_store()`, `create_cache_service()`, and the startup call, logging CRITICAL `Cache: startup build failed` and continuing on failure (§16).
 **Acceptance criteria** (per impl.md §10.4, §14.1, §14.3, §14.5, §16):
 - No existing version: one version holding every `event_scores` row above `NOISE_FILTER_THRESHOLD`, sorted by `ranking_key()`; zero rows still produces an empty, built version.
 - An existing version (Redis survived a restart) is left untouched.
@@ -754,7 +754,7 @@ This document does not introduce new design — every ticket below implements so
 - The full fetch pages through more than one `CACHE_FULL_FETCH_PAGE_SIZE` page correctly, and the matching Events are fetched in chunks of the same size — no single query carries every scored Event's id.
 - `write_cache_version()` writes the new version, moves the pointer, deletes the old version (none on a first build), and sets `last_updated` in one `MULTI/EXEC` — a reader never sees the pointer on a missing version; `incr_version_counter()` only ever increases, across restarts.
 - The stored version is UTF-8 JSON (Chinese text not `\u`-escaped).
-- A failed build logs `cache_startup_build_failed` at CRITICAL and startup continues.
+- A failed build logs `Cache: startup build failed` at CRITICAL and startup continues.
 - Unit-tested against fake repositories and mocked Redis.
 - Integration pass against real Postgres and Redis: seed `events`/`event_scores` across more than one page, start the app, check the stored version, the pointer, and the counter across a restart.
 **Docs:** impl.md §4.1, §6.2, §10.2, §10.3, §10.4, §14.1, §14.3, §14.5, §14.7, §16; design.md §6.1, §6.3–§6.6, §6.8, §11.4.
@@ -819,7 +819,7 @@ This document does not introduce new design — every ticket below implements so
 **Scope:** Consume `stream:event_scored` and build a new cache version per batch, incrementally (impl.md §14.1 `build_new_version()`, §14.2, §14.4; design.md §6.1, §6.2, §6.4).
 - `app/config.py`: `CacheConfig.batch_timeout_ms`/`consumer_name` — no batch-size setting (§14.2).
 - `app/persistent/event_score_repository.py`: `fetch_scores(event_ids)` — the by-id branch (§10.3).
-- `app/cache/cache_service.py`: `build_new_version()` with step 1's fallback to `_build_full()`, `_refresh_cached_records()`, `Candidate`, `_build_candidate_records()`, `_incremental_merge()` (§14.1, §14.4).
+- `app/cache/cache_service.py`: `build_new_version()` with step 1's fallback to `_build_full()`, `_refresh_cached_records()` (§14.1, §14.4).
 - `app/cache/cache_consumer.py`: `CacheConsumer` with a single serial loop — `read_from()` reading everything pending (no `COUNT`), coalesced until `CACHE_BATCH_TIMEOUT_MS` after the first message, `build_new_version()` in `try`/`except` (`cache_build_failed`), batch ACK; no reclaim yet (§14.2).
 - `app/main.py`: the consumer started as a plain Task in `layer_tasks`, after the startup build (§16).
 **Acceptance criteria** (per impl.md §14.1, §14.2, §14.4, §14.7):
