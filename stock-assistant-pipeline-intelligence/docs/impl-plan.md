@@ -687,7 +687,7 @@ This document does not introduce new design — every ticket below implements so
 **Acceptance criteria** (per impl.md §11.3, §13.2):
 - No more than `SCORING_MAX_CONCURRENT` Events are scored at once, independent of Entity Analysis's pool.
 - A rate limit from any Event pauses new Scoring work for `RATE_LIMIT_BACKOFF_S` without pausing Entity Analysis; the message stays un-ACKed.
-- Unit-tested with fake coroutines and a controllable clock.
+- Unit-tested with fake coroutines and a real 1 s backoff.
 - Integration pass against live Vertex AI at the configured concurrency.
 - Each backoff logs WARNING `rate_limit_backoff_started` with `layer` and `backoff_until`, and each gathered batch logs INFO `scoring_batch_completed` with `batch_size` and `latency_ms` (impl.md §11.3).
 **Config note:** `RATE_LIMIT_BACKOFF_S * 1000` must stay below `STREAM_CLAIM_TIMEOUT_MS` (§11.3), as for Entity Analysis.
