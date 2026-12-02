@@ -6,8 +6,9 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from app.common.error_categories import ErrorCategory
-from app.common.errors import ServiceUnavailableError
+from app.common.errors import SAPIError, ServiceUnavailableError
 from app.config import ScoringConfig
+from app.llm.errors import LLMError
 from app.logger import get_logger
 from app.models.event_score import EventScore, LLMScore, RuleScore
 from app.models.versioned_metadata import VersionedMetadata
@@ -23,7 +24,11 @@ from app.scoring.rule_score import (
     count_active_sources,
     get_source_weights,
 )
-from app.skills.brief_summary_skill import BriefSummaryInput, BriefSummarySkill
+from app.skills.brief_summary_skill import (
+    BriefSummaryInput,
+    BriefSummaryResult,
+    BriefSummarySkill,
+)
 
 logger = get_logger(__name__)
 
@@ -69,8 +74,9 @@ class ScoringService:
         """
         Summarize and score the stored Event with this id, and announce its new score. An
         Event no longer stored is skipped, and so is one re-aggregated since it was read. A
-        version already scored is announced again without being scored.
-        Error raised when the brief summary fails to generate.
+        version already scored is announced again without being scored, and a version already
+        summarized keeps its summary.
+        Error raised when the active sources can't be counted.
         """
         event = await self._event_repo.fetch_event(event_id)
         if event is None:
@@ -89,32 +95,36 @@ class ScoringService:
         source_weights = await get_source_weights(
             self._config, [source.source_name for source in event.source_list]
         )
-        brief_task = asyncio.create_task(
-            BriefSummarySkill(
-                BriefSummaryInput(event, constituent_entity_events, source_weights)
-            ).run()
-        )
+        brief_task = None
+        if (
+            event.brief_summary is not None
+            and event.brief_summary_aggregation_updated_at == expected
+        ):
+            logger.info("Brief Summary: reused the stored summary", event_id=str(event_id))
+        else:
+            brief_task = asyncio.create_task(
+                BriefSummarySkill(
+                    BriefSummaryInput(event, constituent_entity_events, source_weights)
+                ).run()
+            )
 
-        total_active_sources = await count_active_sources(self._config)
-        sentiment_agg = compute_sentiment_aggregation(constituent_entity_events, source_weights)
-        rule_score_detail = compute_rule_score(
-            event, sentiment_agg, source_weights, total_active_sources, self._config
-        )
+        try:
+            total_active_sources = await count_active_sources(self._config)
+            sentiment_agg = compute_sentiment_aggregation(constituent_entity_events, source_weights)
+            rule_score_detail = compute_rule_score(
+                event, sentiment_agg, source_weights, total_active_sources, self._config
+            )
+        except asyncio.CancelledError:
+            if brief_task is not None:
+                brief_task.cancel()
+            raise
+        except Exception:
+            if brief_task is not None:
+                await self._salvage_brief_summary(event_id, expected, brief_task)
+            raise
 
-        brief_result = await brief_task
-        brief_log = dataclasses.asdict(brief_result.skill_log) | {"event_id": str(event_id)}
-        if brief_result.failure_reason is not None:
-            logger.info("brief_summary_completed", **brief_log)
-            raise brief_result.failure_reason
-        # Set whenever failure_reason is not.
-        assert brief_result.output is not None
-        await self._event_repo.update_brief_summary(
-            event_id,
-            VersionedMetadata(brief_result.skill_log.skill_version, brief_result.output),
-            expected,
-            brief_result.skill_log.fallback,
-        )
-        logger.info("brief_summary_completed", **brief_log)
+        if brief_task is not None:
+            await self._store_brief_summary(event_id, expected, await brief_task)
 
         if await self._is_stale(event_id, expected):
             return
@@ -140,6 +150,55 @@ class ScoringService:
         if await self._event_score_repo.persist_score_if_not_stale(score, expected) is None:
             return
         await self._publish_event_scored(event_id)
+
+    async def _store_brief_summary(
+        self, event_id: UUID, expected: datetime, brief_result: BriefSummaryResult
+    ) -> None:
+        """
+        Store the brief summary generated for the expected version of the Event.
+        Error raised when the brief summary failed to generate.
+        """
+        brief_log = dataclasses.asdict(brief_result.skill_log) | {"event_id": str(event_id)}
+        if brief_result.failure_reason is not None:
+            logger.info("Brief Summary: summary generation completed", **brief_log)
+            raise brief_result.failure_reason
+        # Set whenever failure_reason is not.
+        assert brief_result.output is not None
+        await self._event_repo.update_brief_summary(
+            event_id,
+            VersionedMetadata(brief_result.skill_log.skill_version, brief_result.output),
+            expected,
+            brief_result.skill_log.fallback,
+        )
+        logger.info("Brief Summary: summary generation completed", **brief_log)
+
+    async def _salvage_brief_summary(
+        self, event_id: UUID, expected: datetime, brief_task: asyncio.Task[BriefSummaryResult]
+    ) -> None:
+        """Store the brief summary still being generated, so a retry can reuse it."""
+        try:
+            await self._store_brief_summary(event_id, expected, await brief_task)
+        except LLMError as exc:
+            # The summary failed to generate, so there is nothing to store.
+            logger.log(
+                exc.log_level,
+                f"Brief Summary: failed to generate the salvaged summary: {exc.dev_message}",
+                event_id=str(event_id),
+                exc_info=exc,
+            )
+        except SAPIError as exc:
+            logger.log(
+                exc.log_level,
+                f"Brief Summary: failed to store the salvaged summary: {exc.dev_message}",
+                event_id=str(event_id),
+                exc_info=exc,
+            )
+        except Exception as exc:
+            logger.error(
+                f"Brief Summary: failed to store the salvaged summary: {exc!r}",
+                event_id=str(event_id),
+                exc_info=exc,
+            )
 
     async def _is_stale(self, event_id: UUID, expected_aggregation_updated_at: datetime) -> bool:
         """Return whether the Event is gone or re-aggregated since the expected version."""
