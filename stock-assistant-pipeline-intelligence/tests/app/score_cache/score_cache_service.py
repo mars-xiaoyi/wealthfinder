@@ -316,7 +316,7 @@ async def build_initial_version_existing_version(
     cache_store.write_cache_version.assert_not_awaited()
 
 
-def score_cache_record_from_dict_round_trip():
+def score_cache_record_from_dict_success():
     """A record read back from its stored JSON equals the record written."""
     record = ScoreCacheRecord(
         event_id=E1,
