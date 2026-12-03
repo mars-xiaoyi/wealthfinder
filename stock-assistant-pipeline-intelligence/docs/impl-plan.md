@@ -736,17 +736,17 @@ This document does not introduce new design — every ticket below implements so
 
 **Status:** Created
 **Depends on:** Scoring: Rule Score & Persist (for `event_scores`, `EventScoreRepository`); Scoring: Brief Summary (for `Event.brief_summary`)
-**Scope:** Build one cache version at startup from every scored Event above the noise threshold, ranked with recency applied (impl.md §14.1 `build_initial_version()`/`_build_full()`, §14.3, §14.5, §10.4, §16; design rationale: design.md §6.1, §6.3–§6.6).
-- `app/config.py`: `CacheConfig.noise_filter_threshold`/`recency_decay_lambda`/`full_fetch_page_size`.
+**Scope:** Build one cache version at startup from every scored Event above the noise threshold and inside the retention window, ranked with recency applied (impl.md §14.1 `build_initial_version()`/`_build_full()`, §14.3, §14.4, §14.5, §10.4, §16; design rationale: design.md §6.1, §6.3–§6.6).
+- `app/config.py`: `CacheConfig.noise_filter_threshold`/`recency_decay_lambda`/`retention_days`/`full_fetch_page_size`.
 - `app/redis/state_client.py`: `get()`, `incr()` (§6.2) — `multi_exec()` already exists.
 - `app/persistent/cache_store.py`: `CacheStore` + `create_cache_store()`/`get_cache_store()` — the write side only: `get_current_version()`, `incr_version_counter()`, `write_cache_version()` (§10.4).
-- `app/persistent/event_score_repository.py`: `fetch_scores()` — the keyset-paginated full fetch only (`event_ids=None`) (§10.3).
+- `app/persistent/event_score_repository.py`: `fetch_scores()` — the keyset-paginated full fetch only (`event_ids=None`), filtered to the retention window (§10.3); `alembic/versions/004_index_event_scores_scored_aggregation_updated_at.py`: the index for that filter (§17).
 - `app/persistent/event_repository.py`: `fetch_events()`, in chunks of `CACHE_FULL_FETCH_PAGE_SIZE` (§10.2).
 - `app/cache/recency.py`: `apply_recency()`, `ranking_key()` (§14.3).
-- `app/cache/cache_service.py`: `CacheEventDetail`, `CacheLLMScoreDetail`, `CacheScoreDetail`, `CacheRecord` with `to_dict()` only; `Candidate`, `_build_candidate_records()`, `_incremental_merge()`; `CacheService` + singleton — `build_initial_version()`, `_build_full()`, `_to_cache_record()`, `_write_new_version()` (UTF-8 JSON via `ensure_ascii=False`) (§14.1, §14.3, §14.4, §14.5).
+- `app/cache/cache_service.py`: `CacheEventDetail`, `CacheLLMScoreDetail`, `CacheScoreDetail`, `CacheRecord` with `to_dict()` only; `Candidate`, `_build_candidate_records()`, `_incremental_merge()`, `_drop_expired()`; `CacheService` + singleton — `build_initial_version()`, `_build_full()`, `_to_cache_record()`, `_write_new_version()` (UTF-8 JSON via `ensure_ascii=False`) (§14.1, §14.3, §14.4, §14.5).
 - `app/main.py`: `create_cache_store()`, `create_cache_service()`, and the startup call, logging CRITICAL `Cache: startup build failed` and continuing on failure (§16).
 **Acceptance criteria** (per impl.md §10.4, §14.1, §14.3, §14.5, §16):
-- No existing version: one version holding every `event_scores` row above `NOISE_FILTER_THRESHOLD`, sorted by `ranking_key()`; zero rows still produces an empty, built version.
+- No existing version: one version holding every `event_scores` row above `NOISE_FILTER_THRESHOLD` whose `aggregation_updated_at` is inside `CACHE_RETENTION_DAYS`, sorted by `ranking_key()`; zero rows still produces an empty, built version. A high-scoring Event just outside the window is left out, one just inside it is kept, and the full fetch reads only scores inside the window.
 - An existing version (Redis survived a restart) is left untouched.
 - `apply_recency()` matches the §14.3 formula: recency decays with hours since `aggregation_updated_at`, its 0.20 share is added to the stored base score, `direction` is applied, then fused with `stock_impact_score`.
 - `ranking_key()` orders by `abs_final_score`, then `|base_rule_score|`, then `last_seen_at`, then `first_seen_at`.
@@ -757,7 +757,7 @@ This document does not introduce new design — every ticket below implements so
 - A failed build logs `Cache: startup build failed` at CRITICAL and startup continues.
 - Unit-tested against fake repositories and mocked Redis.
 - Integration pass against real Postgres and Redis: seed `events`/`event_scores` across more than one page, start the app, check the stored version, the pointer, and the counter across a restart.
-**Docs:** impl.md §4.1, §6.2, §10.2, §10.3, §10.4, §14.1, §14.3, §14.5, §14.7, §16; design.md §6.1, §6.3–§6.6, §6.8, §11.4.
+**Docs:** impl.md §4.1, §6.2, §10.2, §10.3, §10.4, §14.1, §14.3, §14.4, §14.5, §14.7, §16, §17; design.md §6.1, §6.3–§6.6, §6.8, §11.4.
 **Explicitly deferred:** reading a version back and `from_dict()`; the score-triggered build; `scan_orphaned_versions()`.
 **PM note:** meanwhile the cache is rebuilt only at startup; nothing is released before the Cache layer is complete.
 
@@ -819,12 +819,12 @@ This document does not introduce new design — every ticket below implements so
 **Scope:** Consume `stream:event_scored` and build a new cache version per batch, incrementally (impl.md §14.1 `build_new_version()`, §14.2, §14.4; design.md §6.1, §6.2, §6.4).
 - `app/config.py`: `CacheConfig.batch_timeout_ms`/`consumer_name` — no batch-size setting (§14.2).
 - `app/persistent/event_score_repository.py`: `fetch_scores(event_ids)` — the by-id branch (§10.3).
-- `app/cache/cache_service.py`: `build_new_version()` with step 1's fallback to `_build_full()`, `_refresh_cached_records()` (§14.1, §14.4).
+- `app/cache/cache_service.py`: `build_new_version()` with step 1's fallback to `_build_full()` and `_drop_expired()` after the merge, `_refresh_cached_records()` (§14.1, §14.4).
 - `app/cache/cache_consumer.py`: `CacheConsumer` with a single serial loop — `read_from()` reading everything pending (no `COUNT`), coalesced until `CACHE_BATCH_TIMEOUT_MS` after the first message, `build_new_version()` in `try`/`except` (`cache_build_failed`), batch ACK; no reclaim yet (§14.2).
 - `app/main.py`: the consumer started as a plain Task in `layer_tasks`, after the startup build (§16).
 **Acceptance criteria** (per impl.md §14.1, §14.2, §14.4, §14.7):
 - A batch of new scores produces exactly one new version, sorted by `ranking_key()`, with every other cached Event's recency refreshed from its stored inputs — no DB read beyond the batch.
-- Merge: the four §14.4 rows (replace / insert / remove / ignore), decided on the **stored** `abs_final_score`; a cached Event not in this batch keeps its place whatever its recency.
+- Merge: the four §14.4 rows (replace / insert / remove / ignore), decided on the **stored** `abs_final_score`; a cached Event not in this batch keeps its place whatever its recency, until its `aggregation_updated_at` passes `CACHE_RETENTION_DAYS` — every build drops those.
 - The batch is ACKed only after the version write succeeds.
 - A failed build (DB or Redis) logs `cache_build_failed`, leaves the batch un-ACKed, writes no version, and the loop continues; the layer Task doesn't crash.
 - Builds never run concurrently.
@@ -904,7 +904,7 @@ This document does not introduce new design — every ticket below implements so
 - `app/api/schemas.py`: `MorningBriefRefreshResponse` (§3.5).
 - `app/api/routes/morning_brief_refresh.py`: `post_morning_brief_refresh()` (§15.7), registered in `create_app()` (§15.1).
 **Acceptance criteria** (per impl.md §14.9, §15.7; api.md §3.5):
-- A refresh with no new scores writes a new version: every cached Event's recency recomputed as of now, re-sorted, no DB query; returns 200 with `status: "success"` and the new `cache_version`.
+- A refresh with no new scores writes a new version: every cached Event's recency recomputed as of now, Events past `CACHE_RETENTION_DAYS` dropped, re-sorted, no DB query; returns 200 with `status: "success"` and the new `cache_version`.
 - A refresh during a score-triggered build waits for it — the two never overlap, and neither overwrites the other's version.
 - No version yet (failed startup build) → the refresh does the full build.
 - Redis unreachable → 503 `COMMON-5001`, nothing written, the previous version keeps serving.
@@ -924,13 +924,12 @@ This document does not introduce new design — every ticket below implements so
 - **`RECENCY_DECAY_LAMBDA`:** whether ranking favours fresh Events the way analysts expect, on a hand-checked sample of Morning Briefs.
 - **`TOP_K_DEFAULT`:** whether the default result size fits the client.
 - **Q-1 (Cache's share):** `CACHE_BATCH_TIMEOUT_MS`, from build frequency and duration.
-- **Cache growth (Q-17):** cache size and `GET /v1/morning-brief` latency over the run — checks the retention policy decided before go-live (design.md §14 Q-17), or, if none was adopted, how fast the cache grows and how often old Events appear in the backfill.
+- **`CACHE_RETENTION_DAYS`:** cache size, build duration and `GET /v1/morning-brief` latency over the run, and how often Events near the end of the window appear in the backfill.
 **Acceptance criteria:**
 - Each tuning item has measured numbers and a decision: keep the default, or change it with the reason.
 - Changed defaults are applied in `app/config.py` and impl.md §4.1.
-- Q-17's growth, latency and old-Event-in-backfill numbers are recorded against whatever retention decision was made before go-live.
 - Q-1 is marked resolved in impl.md §18 and design.md §14 once every layer's share is answered.
-**Docs:** impl.md §4.1, §14, §15.3, §18; design.md §6, §14 (Q-1, Q-17).
+**Docs:** impl.md §4.1, §14, §15.3, §18; design.md §6, §14 (Q-1).
 **PM note:** run length to be set; can share the production run with the other layers' validation tickets.
 
 ---
