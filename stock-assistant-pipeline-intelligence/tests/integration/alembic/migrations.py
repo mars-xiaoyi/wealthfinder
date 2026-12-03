@@ -252,7 +252,7 @@ async def upgrade_downgrade_003_success(infra: Infra, alembic):
         event_id = uuid.uuid4()
         await conn.execute(_INSERT_EVENT_SQL, event_id)
 
-        alembic("upgrade", "head")
+        alembic("upgrade", "003")
 
         assert await _columns(conn, "event_scores") == EVENT_SCORES_COLUMNS
         assert await _indexes(conn, "event_scores") == EVENT_SCORES_INDEXES
@@ -269,6 +269,44 @@ async def upgrade_downgrade_003_success(infra: Infra, alembic):
         assert await conn.fetchval("SELECT to_regclass('event_scores') IS NULL")
         assert await conn.fetch("SELECT event_id FROM events") == [(event_id,)]
         assert await conn.fetch("SELECT version_num FROM alembic_version") == [("002",)]
+    finally:
+        alembic("downgrade", "base")
+        alembic("upgrade", "head")
+        await conn.close()
+
+
+SCORED_AGGREGATION_UPDATED_AT_INDEX = {
+    "idx_event_scores_scored_aggregation_updated_at": "CREATE INDEX "
+    "idx_event_scores_scored_aggregation_updated_at ON public.event_scores USING btree "
+    "(scored_aggregation_updated_at)",
+}
+
+
+async def upgrade_downgrade_004_success(infra: Infra, alembic):
+    """Upgrading from 003 indexes event_scores.scored_aggregation_updated_at; downgrading drops
+    the index and leaves the stored scores."""
+    alembic("downgrade", "base")
+    alembic("upgrade", "003")
+    conn = await asyncpg.connect(infra.env()["DATABASE_URL"])
+    try:
+        event_id = uuid.uuid4()
+        await conn.execute(_INSERT_EVENT_SQL, event_id)
+        score_id = uuid.uuid4()
+        await conn.execute(_INSERT_EVENT_SCORE_SQL, score_id, event_id)
+
+        alembic("upgrade", "004")
+
+        assert await _indexes(conn, "event_scores") == {
+            **EVENT_SCORES_INDEXES,
+            **SCORED_AGGREGATION_UPDATED_AT_INDEX,
+        }
+        assert await conn.fetch("SELECT version_num FROM alembic_version") == [("004",)]
+
+        alembic("downgrade", "-1")
+
+        assert await _indexes(conn, "event_scores") == EVENT_SCORES_INDEXES
+        assert await conn.fetch("SELECT score_id FROM event_scores") == [(score_id,)]
+        assert await conn.fetch("SELECT version_num FROM alembic_version") == [("003",)]
     finally:
         alembic("downgrade", "base")
         alembic("upgrade", "head")
