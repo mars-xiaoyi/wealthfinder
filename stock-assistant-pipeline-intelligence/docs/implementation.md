@@ -417,8 +417,8 @@ class ScoredEventRecord(BaseModel):
     score: ScoreDetail
 
 class MorningBriefResponse(BaseModel):
-    cache_version: Optional[int]
-    last_updated: Optional[datetime]
+    cache_version: int              # never null on a 200 (§15.3)
+    last_updated: datetime
     events: List[ScoredEventRecord]
 
 # ── POST /v1/admin/morning-brief-refresh ──────────────────────────────────
@@ -4831,8 +4831,8 @@ class ScoreCacheEventDetail:
     event_type_secondary: list[str]
     source_count: int
     source_list: list[EntitySource]           # §3.3
-    summary_short: Optional[str]
-    summary_full: Optional[str]
+    summary_short: str
+    summary_full: str
     key_numbers: list[str]
     aggregation_updated_at: datetime            # internal-only — §14.3's recency recompute input
 
@@ -5208,11 +5208,12 @@ async def _write_new_version(self, sorted_records: list[ScoreCacheRecord], old_v
 
 #### Function: `_to_cache_record(event: Event, score: EventScore, final_base_rule_score: float, final_abs_final_score: float) -> ScoreCacheRecord`
 
-Builds one `ScoreCacheRecord` (§14.1) from a fresh `Event`/`EventScore` pair. `abs_final_score`/`base_rule_score` take the `final_*` arguments; the stored pre-recency values go into `ScoreCacheScoreDetail.stored_base_rule_score`. `event.brief_summary` unwraps into `summary_short`/`summary_full`/`key_numbers` (`None`/empty if absent, §3.3):
+Builds one `ScoreCacheRecord` (§14.1) from a fresh `Event`/`EventScore` pair. `abs_final_score`/`base_rule_score` take the `final_*` arguments; the stored pre-recency values go into `ScoreCacheScoreDetail.stored_base_rule_score`. `event.brief_summary` unwraps into `summary_short`/`summary_full`/`key_numbers`; it is always set, since Scoring stores an Event's brief summary before its score (§13.1):
 
 ```python
 def _to_cache_record(event: Event, score: EventScore, final_base_rule_score: float, final_abs_final_score: float) -> ScoreCacheRecord:
-    brief = event.brief_summary.output if event.brief_summary else None
+    assert event.brief_summary is not None
+    brief = event.brief_summary.output
     return ScoreCacheRecord(
         event_id=event.event_id, exchange=event.exchange, stock_code=event.stock_code,
         event_type_primary=event.event_type_primary,
@@ -5221,9 +5222,8 @@ def _to_cache_record(event: Event, score: EventScore, final_base_rule_score: flo
         event=ScoreCacheEventDetail(
             event_type_secondary=event.event_type_secondary or [], source_count=event.source_count,
             source_list=event.source_list or [],
-            summary_short=brief.summary_short if brief else None,
-            summary_full=brief.summary_full if brief else None,
-            key_numbers=brief.key_numbers if brief else [],
+            summary_short=brief.summary_short, summary_full=brief.summary_full,
+            key_numbers=brief.key_numbers,
             aggregation_updated_at=event.aggregation_updated_at,
         ),
         score=ScoreCacheScoreDetail(
@@ -5284,7 +5284,7 @@ class ScoreCacheReader:
         raw = await self._score_cache_store.read_cache_version(version)
         if raw is None:
             return None
-        records = [ScoreCacheRecord.from_dict(item) for item in json.loads(raw)]
+        records = [ScoreCacheRecord.from_dict(item) for item in json.loads(raw)]   # failure → ParseError (§15.3)
         if self._version is None or version > self._version:   # never replace a newer held version with an older one
             self._version, self._records = version, records
         return records
@@ -5353,12 +5353,13 @@ CACHE_UNAVAILABLE = "SAPI-5001"            # Morning Brief cache has no current 
 
 #### `app/common/error_categories.py` — Error Categories
 
-The part of SAPI an error was raised from. Every raise site sets one, by where the raising code lives: anything under `app/common/` uses `COMMON`, except the HK Stock List (§4.2), which has its own; other packages use their own member (`app/clients/admin_client.py` → `ADMIN_CLIENT`, `app/aggregation/` → `AGGREGATION`, `app/config.py` → `CONFIG`, `app/db/` → `DB`, `app/entity_analysis/` → `ENTITY_ANALYSIS`, `app/llm/` → `LLM`, `app/clients/news_client.py` → `NEWS_CLIENT`, `app/redis/` → `REDIS`, `app/scoring/` → `SCORING`). Each ticket adds the members it first uses. Raise-site samples elsewhere in this doc leave `category` out; every real raise site passes one.
+The part of SAPI an error was raised from. Every raise site sets one, by where the raising code lives: anything under `app/common/` uses `COMMON`, except the HK Stock List (§4.2), which has its own; other packages use their own member (`app/clients/admin_client.py` → `ADMIN_CLIENT`, `app/aggregation/` → `AGGREGATION`, `app/config.py` → `CONFIG`, `app/db/` → `DB`, `app/entity_analysis/` → `ENTITY_ANALYSIS`, `app/llm/` → `LLM`, `app/clients/news_client.py` → `NEWS_CLIENT`, `app/redis/` → `REDIS`, `app/scoring/` → `SCORING`, `app/api/` → `API`). Each ticket adds the members it first uses. Raise-site samples elsewhere in this doc leave `category` out; every real raise site passes one.
 
 ```python
 class ErrorCategory(StrEnum):
     ADMIN_CLIENT = "ADMIN_CLIENT"
     AGGREGATION = "AGGREGATION"
+    API = "API"
     COMMON = "COMMON"
     CONFIG = "CONFIG"
     DB = "DB"
@@ -5481,16 +5482,17 @@ status = healthy   (HTTP 200) otherwise
 
 ### 15.3 `app/api/routes/morning_brief.py` — `GET /v1/morning-brief`
 
-#### Handler: `get_morning_brief(stocks: Annotated[str, Query(min_length=1)], k: Annotated[int | None, Query(ge=1, le=50)] = None) -> MorningBriefResponse`
+#### Handler: `get_morning_brief(stocks: Annotated[str, Query(pattern=r"^\d{5}(,\d{5})*$")], k: Annotated[int | None, Query(ge=1, le=50)] = None) -> MorningBriefResponse`
 
-`stocks` is comma-separated, split by the handler; an omitted `k` means `ScoreCacheConfig.top_k_default` (TOP_K_DEFAULT). The handler reads infra through `get_score_cache_store()` (§10.4) and `get_score_cache_reader()` (§14.8), per §5.4.
+`stocks` is one or more comma-separated bare 5-digit codes, split by the handler; an omitted `k` means `ScoreCacheConfig.top_k_default` (TOP_K_DEFAULT). The handler reads infra through `get_score_cache_store()` (§10.4) and `get_score_cache_reader()` (§14.8), per §5.4.
 
 ```
 Purpose : Serve the current Morning Brief cache, filtered/ranked per stocks
           and k (system-design.md §7.3, api.md §3.3).
-Errors  : HTTP 400 COMMON-4001 on validation (stocks empty, k out of [1,50])
+Errors  : HTTP 400 COMMON-4001 on validation (stocks not comma-separated 5-digit codes, k out of [1,50])
           HTTP 503 SAPI-5001 if no cache version has ever been built successfully
-          HTTP 503 COMMON-5001 if Redis is unreachable
+          HTTP 503 COMMON-5001 if Redis is unreachable, or the version is replaced on every read
+          HTTP 500 COMMON-6000 if the stored version isn't in the form the build writes
 ```
 
 #### Server processing logic (design rationale: system-design.md §7.3)
@@ -5519,7 +5521,8 @@ async def get_morning_brief(stocks: str, k: int | None = None) -> MorningBriefRe
         if cached is not None:
             break
     else:
-        raise ServiceUnavailableError("cache version kept disappearing between reads")   # 503 COMMON-5001
+        raise ServiceUnavailableError("cache version kept disappearing between reads",
+                                      log_level=logging.WARNING)   # 503 COMMON-5001; transient
 
     records = cached   # already ranked by the build (§14.3) — read-only, shared by every request (§14.8)
 
@@ -5532,10 +5535,12 @@ async def get_morning_brief(stocks: str, k: int | None = None) -> MorningBriefRe
         chosen = {r.event_id for r in selected}
         selected += [r for r in records if r.event_id not in chosen][: k - len(selected)]
 
-    return MorningBriefResponse(
-        cache_version=pointer.version, last_updated=pointer.last_updated,
-        events=[r.to_dict() for r in selected],   # extra="ignore" drops the three internal fields (§14.5)
-    )
+    # extra="ignore" drops the three internal fields (§14.5). A record the model rejects raises
+    # ParseError (500 COMMON-6000), as a version json.loads/from_dict() can't parse does (§14.8).
+    return MorningBriefResponse.model_validate({
+        "cache_version": pointer.version, "last_updated": pointer.last_updated,
+        "events": [r.to_dict() for r in selected],
+    })
 ```
 
 > **`SAPI-5001` vs. the empty-cache response.** `pointer is None` (no cache version has ever been built) is the sole `SAPI-5001` trigger; a built cache with zero matching Events after `NOISE_FILTER_THRESHOLD` filtering is a plain `200` with a non-null `cache_version`/`last_updated` and an empty `events` array — `cache_version`/`last_updated` are never null on a `200` response. system-design.md §7.4 and `docs/api.md` §3.3 match this.
@@ -5547,6 +5552,7 @@ class MorningBriefCacheUnavailableError(SAPIError):
     error_type = ErrorType.STORAGE
     error_code = error_codes.CACHE_UNAVAILABLE
     message = "Morning brief cache unavailable"
+    log_level = logging.WARNING   # the next successful build clears it, no code or config change
 ```
 
 ### 15.5 `app/api/routes/hk_stock_list_sync.py` — `POST /v1/admin/hk-stock-list-sync`
