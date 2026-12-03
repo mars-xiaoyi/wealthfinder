@@ -4931,7 +4931,7 @@ class ScoreCacheRecord:
         )
 
 @dataclass
-class Candidate:
+class ScoreCacheCandidate:
     """A record plus its stored (pre-recency) abs_final_score, which _incremental_merge()
     (§14.4) needs for the threshold check."""
     record: ScoreCacheRecord
@@ -5137,17 +5137,17 @@ def ranking_key(record: ScoreCacheRecord) -> tuple:
     return (record.abs_final_score, abs(record.base_rule_score), record.last_seen_at, record.first_seen_at)
 ```
 
-#### Function: `_build_candidate_records(scores: list[EventScore], events: dict[UUID, Event], decay_lambda: float) -> dict[UUID, Candidate]`
+#### Function: `_build_candidate_records(scores: list[EventScore], events: dict[UUID, Event], decay_lambda: float) -> dict[UUID, ScoreCacheCandidate]`
 
-Converts this cycle's scores (the full table from `build_initial_version()`, otherwise the batch) into `ScoreCacheRecord`s with recency applied, returning `{event_id: Candidate}`. `Candidate.stored_abs_final_score` is carried because `_incremental_merge()` (§14.4) must threshold on the stored value, not the recency-adjusted `Candidate.record.abs_final_score`:
+Converts this cycle's scores (the full table from `build_initial_version()`, otherwise the batch) into `ScoreCacheRecord`s with recency applied, returning `{event_id: ScoreCacheCandidate}`. `ScoreCacheCandidate.stored_abs_final_score` is carried because `_incremental_merge()` (§14.4) must threshold on the stored value, not the recency-adjusted `ScoreCacheCandidate.record.abs_final_score`:
 
 ```python
-def _build_candidate_records(scores: list[EventScore], events: dict[UUID, Event], decay_lambda: float) -> dict[UUID, Candidate]:
+def _build_candidate_records(scores: list[EventScore], events: dict[UUID, Event], decay_lambda: float) -> dict[UUID, ScoreCacheCandidate]:
     result = {}
     for score in scores:
         event = events[score.event_id]
         final_base, final_abs = apply_recency(event.aggregation_updated_at, score.base_rule_score, score.direction, score.stock_impact_score, decay_lambda)
-        result[score.event_id] = Candidate(_to_cache_record(event, score, final_base, final_abs), score.abs_final_score)
+        result[score.event_id] = ScoreCacheCandidate(_to_cache_record(event, score, final_base, final_abs), score.abs_final_score)
     return result
 ```
 
@@ -5163,7 +5163,7 @@ Uses the **stored** `abs_final_score` from `event_scores` (pre-recency) for incl
 | Updated Event, stored `abs_final_score < NOISE_FILTER_THRESHOLD`, not in cache | Ignore |
 
 ```python
-def _incremental_merge(current: dict[UUID, ScoreCacheRecord], candidates: dict[UUID, Candidate], threshold: float) -> dict[UUID, ScoreCacheRecord]:
+def _incremental_merge(current: dict[UUID, ScoreCacheRecord], candidates: dict[UUID, ScoreCacheCandidate], threshold: float) -> dict[UUID, ScoreCacheRecord]:
     merged = dict(current)
     for event_id, candidate in candidates.items():
         if candidate.stored_abs_final_score >= threshold:
