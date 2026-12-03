@@ -587,6 +587,7 @@ class CacheConfig:
     orphan_cleanup_interval_s: int           # env: CACHE_ORPHAN_CLEANUP_INTERVAL_S
     recency_decay_lambda: float              # env: RECENCY_DECAY_LAMBDA
     top_k_default: int                       # env: TOP_K_DEFAULT
+    retention_days: int                      # env: CACHE_RETENTION_DAYS (default 90) — the retention window, `_drop_expired()` (§14.4)
     full_fetch_page_size: int                # env: CACHE_FULL_FETCH_PAGE_SIZE — EventScoreRepository.fetch_scores()'s (§10.3) page size, used only by the full build (`_build_full()`, §14.1)
     consumer_name: str                       # env: HOSTNAME, fallback "sapi-cache-1" — see §6.1's Reclaim pattern
 ```
@@ -3309,17 +3310,21 @@ async def fetch_scored_aggregation_updated_at(self, event_id: UUID) -> Optional[
     return row["scored_aggregation_updated_at"] if row is not None else None
 ```
 
-#### Method: `fetch_scores(event_ids: Optional[list[UUID]] = None, page_size: int = 1000) -> list[EventScore]`
+#### Method: `fetch_scores(event_ids: Optional[list[UUID]] = None, page_size: int = 1000, aggregation_updated_since: Optional[datetime] = None) -> list[EventScore]`
 
-`CacheService`'s (§14.1) read of which Events have been scored: `event_ids=None` is the full fetch (only `_build_full()`), and a list is the incremental fetch (`build_new_version()`; `page_size` unused). Reads only `event_scores` (no join); `CacheService` fetches the `Event` rows via `EventRepository.fetch_events()` (§10.2). Reuses `_row_to_event_score()`.
+`CacheService`'s (§14.1) read of which Events have been scored: `event_ids=None` is the full fetch (only `_build_full()`): every score whose `scored_aggregation_updated_at` is at or after `aggregation_updated_since`, the retention cutoff `CacheService` computes (§14.4). A list is the incremental fetch (`build_new_version()`; `page_size` and `aggregation_updated_since` unused). Reads only `event_scores` (no join); `CacheService` fetches the `Event` rows via `EventRepository.fetch_events()` (§10.2). Reuses `_row_to_event_score()`.
 
 The full fetch is keyset-paginated on `event_id` (indexed via `uq_event_scores_event_id`, §17): `event_scores` grows over the service's lifetime, and keyset pagination costs the same on every page, unlike `OFFSET`. `CacheService` passes `self._config.full_fetch_page_size` (`CACHE_FULL_FETCH_PAGE_SIZE`, §4.1); the default is `1000`.
 
 ```python
 _SELECT_EVENT_SCORES_BY_IDS_SQL = "SELECT * FROM event_scores WHERE event_id = ANY($1)"
-_SELECT_EVENT_SCORES_PAGE_SQL = "SELECT * FROM event_scores WHERE event_id > $1 ORDER BY event_id LIMIT $2"
+_SELECT_EVENT_SCORES_PAGE_SQL = """
+    SELECT * FROM event_scores
+    WHERE scored_aggregation_updated_at >= $1 AND event_id > $2
+    ORDER BY event_id LIMIT $3
+"""
 
-async def fetch_scores(self, event_ids: Optional[list[UUID]] = None, page_size: int = 1000) -> list[EventScore]:
+async def fetch_scores(self, event_ids: Optional[list[UUID]] = None, page_size: int = 1000, aggregation_updated_since: Optional[datetime] = None) -> list[EventScore]:
     if event_ids is not None:
         rows = await self._db.fetch_all(_SELECT_EVENT_SCORES_BY_IDS_SQL, event_ids)
         return [_row_to_event_score(row) for row in rows]
@@ -3327,7 +3332,7 @@ async def fetch_scores(self, event_ids: Optional[list[UUID]] = None, page_size: 
     results = []
     last_id = UUID(int=0)   # smaller than any real UUID — the first page starts here
     while True:
-        page = await self._db.fetch_all(_SELECT_EVENT_SCORES_PAGE_SQL, last_id, page_size)
+        page = await self._db.fetch_all(_SELECT_EVENT_SCORES_PAGE_SQL, aggregation_updated_since, last_id, page_size)
         results.extend(_row_to_event_score(row) for row in page)
         if len(page) < page_size:
             break
@@ -4970,17 +4975,20 @@ class CacheService:
         """A cache version from every scored Event — the only full DB fetch. Used by
         build_initial_version() at startup, and by build_new_version() when no version
         exists yet (the startup build failed), so a DB that was down at boot still gets
-        the whole history into the cache on the first successful build.
-        1. scores = await self._event_score_repo.fetch_scores() (§10.3) — full,
-           keyset-paginated.
+        every Event inside the retention window into the cache on the first successful build.
+        1. cutoff = the retention cutoff (§14.4); scores = await
+           self._event_score_repo.fetch_scores(page_size=self._config.full_fetch_page_size,
+           aggregation_updated_since=cutoff) (§10.3) — every score inside the retention
+           window, keyset-paginated.
         2. events = {} ; for each chunk of self._config.full_fetch_page_size ids in
            [s.event_id for s in scores]: events.update({e.event_id: e for e in await
            self._event_repo.fetch_events(chunk)}) (§10.2) — chunked like the score fetch, so
-           no single query carries every scored Event's id (event_scores grows without bound).
+           no single query carries every scored Event's id.
         3. candidates = _build_candidate_records(scores, events,
            self._config.recency_decay_lambda) (§14.3).
-        4. merged = _incremental_merge({}, candidates, self._config.noise_filter_threshold)
-           (§14.4) — against an empty dict this is a plain threshold filter.
+        4. merged = _drop_expired(_incremental_merge({}, candidates,
+           self._config.noise_filter_threshold), cutoff) (§14.4) — against an empty dict the
+           merge is a plain threshold filter.
         5. sorted_records = sorted(merged.values(), key=ranking_key, reverse=True) (§14.3).
         6. return await self._write_new_version(sorted_records, old_version=None, started=started) (§14.5),
            where started = time.perf_counter() taken on entry.
@@ -4992,12 +5000,13 @@ class CacheService:
         """Everything from §14.2's flowchart node BUILD onward; incremental once a version exists.
         Returns the version written. The whole body runs under self._build_lock. An empty
         event_ids is the daily refresh (§14.9): steps 3–4 are skipped (no DB read) and step 6
-        merges nothing, so the build only recomputes recency for what's already cached.
+        merges nothing, so the build only recomputes recency for what's already cached and drops
+        what has passed the retention window.
         1. current_version = await self._cache_store.get_current_version() (§10.4).
            None — only if build_initial_version() failed at startup (§16): await
            self._build_full() and return. The full fetch already includes this batch's
            scores (they're written before stream:event_scored is published, §13.1), so the
-           cache starts from the whole history, not from this batch alone.
+           cache starts from the whole retention window, not from this batch alone.
         2. current = await self._refresh_cached_records(current_version) — CPU only, no DB read.
         3. scores = await self._event_score_repo.fetch_scores(event_ids) (§10.3) — this
            batch only.
@@ -5005,8 +5014,9 @@ class CacheService:
            self._event_repo.fetch_events([s.event_id for s in scores])} (§10.2).
         5. candidates = _build_candidate_records(scores, events,
            self._config.recency_decay_lambda) (§14.3) — recency computed fresh.
-        6. merged = _incremental_merge(current, candidates,
-           self._config.noise_filter_threshold) (§14.4).
+        6. merged = _drop_expired(_incremental_merge(current, candidates,
+           self._config.noise_filter_threshold), cutoff) (§14.4), cutoff computed once the
+           lock is held.
         7. sorted_records = sorted(merged.values(), key=ranking_key, reverse=True) (§14.3).
         8. return await self._write_new_version(sorted_records, current_version, started) (§14.5),
            where started = time.perf_counter() taken once the lock is held.
@@ -5093,7 +5103,7 @@ flowchart TD
 
 Combining reclaimed ids into the same batch as the current `read_from()` gives at most one `build_new_version()`, and one version bump, per iteration.
 
-> **The loop coalesces reads into one build.** `read_from()` returns as soon as any message is available (§6.1), so under a steady trickle of scores each read would carry one message — and each build re-serialises and rewrites the whole cache, a cost that grows with cache size (Q-17). After the first non-empty read, the loop keeps calling `read_from()` with `BLOCK` = the time left until `CACHE_BATCH_TIMEOUT_MS` has passed since the first message, then builds once and ACKs everything collected. There's no batch-size limit (`COUNT` is omitted): a build costs about the same whether it merges one score or hundreds, since its cost is rewriting the whole cache — the layer only cares *whether* new scores arrived, not how many. Under load that's at most one build per `CACHE_BATCH_TIMEOUT_MS`; an isolated message still waits at most that long. Inline reclaim uses a fixed page, `_RECLAIM_COUNT = 100` (Redis's own `XAUTOCLAIM` default); anything beyond it is reclaimed on the next check. The other layers don't need this — each of their messages is processed independently, so batch size only shapes dispatch.
+> **The loop coalesces reads into one build.** `read_from()` returns as soon as any message is available (§6.1), so under a steady trickle of scores each read would carry one message — and each build re-serialises and rewrites the whole cache, a cost that grows with cache size. After the first non-empty read, the loop keeps calling `read_from()` with `BLOCK` = the time left until `CACHE_BATCH_TIMEOUT_MS` has passed since the first message, then builds once and ACKs everything collected. There's no batch-size limit (`COUNT` is omitted): a build costs about the same whether it merges one score or hundreds, since its cost is rewriting the whole cache — the layer only cares *whether* new scores arrived, not how many. Under load that's at most one build per `CACHE_BATCH_TIMEOUT_MS`; an isolated message still waits at most that long. Inline reclaim uses a fixed page, `_RECLAIM_COUNT = 100` (Redis's own `XAUTOCLAIM` default); anything beyond it is reclaimed on the next check. The other layers don't need this — each of their messages is processed independently, so batch size only shapes dispatch.
 
 > **A failed build fails the batch, not the layer.** `build_new_version()` is wrapped in `try`/`except Exception`: log warning `cache_build_failed` with `exc_info`, leave the whole batch unACKed, continue the loop. The inline reclaim retries it after `STREAM_CLAIM_TIMEOUT_MS`, and `CACHE_MAX_RETRY` dead-letters a batch's messages that keep failing. Letting the exception escape would crash the layer Task on every DB or Redis blip (cancelling `orphan_cleanup_loop()` with it) and restart it through Coroutine Monitoring (§16) — noisy CRITICAL logs and a flapping `layers.cache` for an ordinary transient error. `asyncio.CancelledError` is not caught. A failed build writes nothing: the version write is one `MULTI/EXEC` (§14.5).
 
@@ -5163,9 +5173,18 @@ def _incremental_merge(current: dict[UUID, CacheRecord], candidates: dict[UUID, 
     return merged
 ```
 
-`current` is untouched for every `event_id` not in `candidates`: an Event not updated this cycle keeps its inclusion status and only its display values are refreshed (§14.1), so decay alone can never remove an Event (system-design.md §6.4).
+`current` is untouched for every `event_id` not in `candidates`: an Event not updated this cycle keeps its inclusion status and only its display values are refreshed (§14.1), so decay never removes an Event; only the retention window below does (system-design.md §6.4).
 
-**The DB fetch (§14.1) only needs the batch.** The cache has no retention policy (Q-17), so "every id in `current`" grows without bound. `_to_cache_record()` (§14.5) stores the three inputs `apply_recency()` needs, so `_refresh_cached_records()` never touches the DB and the fetch is bounded by batch size.
+**The DB fetch (§14.1) only needs the batch.** "Every id in `current`" is every Event of the last `CACHE_RETENTION_DAYS`, thousands of them. `_to_cache_record()` (§14.5) stores the three inputs `apply_recency()` needs, so `_refresh_cached_records()` never touches the DB and the fetch is bounded by batch size.
+
+#### Function: `_drop_expired(records: dict[UUID, CacheRecord], cutoff: datetime) -> dict[UUID, CacheRecord]`
+
+The retention window (system-design.md §6.4), applied after `_incremental_merge()` on every build — the full build, a score-triggered build and the daily refresh (§14.9) — to cached Events and this batch's alike. `cutoff = datetime.now(timezone.utc) - timedelta(days=self._config.retention_days)`, computed once per build. Reads only the cached `aggregation_updated_at`, so no DB read:
+
+```python
+def _drop_expired(records: dict[UUID, CacheRecord], cutoff: datetime) -> dict[UUID, CacheRecord]:
+    return {event_id: record for event_id, record in records.items() if record.event.aggregation_updated_at >= cutoff}
+```
 
 ### 14.5 Versioned Cache Replacement (system-design.md §6.5)
 
@@ -5275,7 +5294,7 @@ Module-level singleton + getter (§5.1): `create_cache_reader()` (after `create_
 
 ### 14.9 Daily Refresh (system-design.md §6.9)
 
-`POST /v1/admin/morning-brief-refresh` (§15.7) calls `CacheService.build_new_version([])` directly and returns the version it wrote. An empty batch reads nothing from the DB: it recomputes recency for every cached Event from its stored inputs, re-sorts, and writes a new version — the only way recency moves forward on a day with no new scores. Admin's scheduler decides when (`admin-tad.md` §3.6); SAPI has no schedule or setting of its own.
+`POST /v1/admin/morning-brief-refresh` (§15.7) calls `CacheService.build_new_version([])` directly and returns the version it wrote. An empty batch reads nothing from the DB: it recomputes recency for every cached Event from its stored inputs, drops Events past the retention window (§14.4), re-sorts, and writes a new version — the only way recency moves forward on a day with no new scores. Admin's scheduler decides when (`admin-tad.md` §3.6); SAPI has no schedule or setting of its own.
 
 The endpoint is a second caller of `build_new_version()` alongside `CacheConsumer`'s loop (§14.2), so `CacheService._build_lock` (§14.1) — an `asyncio.Lock` around every build, including `build_initial_version()` — is what keeps builds from overlapping now; the loop's own serial processing no longer covers it alone. A refresh arriving during a score-triggered build waits for it. If no version exists yet, `build_new_version()`'s step 1 falls back to the full build, so the refresh also recovers a failed startup build. In-process only — SAPI runs as one replica (system-design.md §13.2).
 
@@ -5287,7 +5306,7 @@ The endpoint is a second caller of `build_new_version()` alongside `CacheConsume
 | `RedisStateClient` unreachable | Any read or write inside `build_new_version()` raises; caught by `_consumer_loop()` (§14.2): log warning `cache_build_failed`, do not ACK, retried via the inline reclaim |
 | Atomic pipeline failure | `write_cache_version()`'s `MULTI/EXEC` (§10.4) raises with nothing written — no in-place retry; caught the same way, batch unACKed and retried via the inline reclaim |
 | Orphan cleanup failure | `CacheService.orphan_cleanup_loop()` (§14.6) logs warning; retry next interval — its own concern, unrelated to `build_new_version()`'s error handling above |
-| Initial cache build failure (startup) | `CacheService.build_initial_version()` raises; caught in `main.py`'s lifespan (§16), not here — logs CRITICAL, startup continues, `current_version` stays unbuilt. The first batch's `build_new_version()` (§14.1 step 1) sees no version and does the full build instead, so the whole history is recovered once the DB is back; until then `GET /v1/morning-brief` returns `SAPI-5001` |
+| Initial cache build failure (startup) | `CacheService.build_initial_version()` raises; caught in `main.py`'s lifespan (§16), not here — logs CRITICAL, startup continues, `current_version` stays unbuilt. The first batch's `build_new_version()` (§14.1 step 1) sees no version and does the full build instead, so every Event inside the retention window is recovered once the DB is back; until then `GET /v1/morning-brief` returns `SAPI-5001` |
 | `RedisStreamClient` unreachable | Per §6.1 |
 
 ---
@@ -5863,6 +5882,14 @@ CREATE INDEX idx_event_scores_base_rule_score ON event_scores (base_rule_score);
 CREATE INDEX idx_event_scores_llm_fallback ON event_scores (llm_fallback);
 ```
 
+### `alembic/versions/004_index_event_scores_scored_aggregation_updated_at.py`
+
+For the full fetch's retention filter (§10.3, §14.4). A separate file, since `003` is already applied.
+
+```sql
+CREATE INDEX idx_event_scores_scored_aggregation_updated_at ON event_scores (scored_aggregation_updated_at);
+```
+
 
 ---
 
@@ -5883,7 +5910,6 @@ Open questions from system-design.md §14 carry forward below, plus implementati
 | Q-11 | Validate the common `HTTP_TIMEOUT_S=120` (§4.1 — covers SADI, Admin, and HKEXnews calls) against real latency measurements (`LLM_API_TIMEOUT_S` is measured, §4.1) | Latency tuning | Week 1 |
 | Q-15 | Validate `source_heat_score`'s `source_count / TOTAL_ACTIVE_SOURCES` formula against real cross-source corroboration rates | `source_heat_score` calibration | Week 1-2 |
 | Q-16 | Validate the name checks of entity verification (§4.2 `name_matches_stock`/`lookup_stock`) at real volume: how often `lookup_stock` decides an entity, and a hand-checked sample of its matches and of unverified entities | EntityAnalysisSkill accuracy | Week 2 |
-| Q-17 | Morning Brief cache retention: Events never age out of the cache (§14.4), so it grows without bound and old high-impact Events keep surfacing in the backfill | Morning Brief content; build cost (§14.1, §14.9); Redis memory | Pre-go-live (product decision) |
 
 (Q-4, Q-5, Q-7, Q-8, Q-12, Q-13, Q-14 are marked Resolved in system-design.md §14 and are not repeated here.)
 
