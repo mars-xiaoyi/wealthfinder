@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import UTC, datetime
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
@@ -209,6 +210,7 @@ async def get_morning_brief_version_keeps_being_replaced(cache_store):
 
     assert exc_info.value.error_code == "COMMON-5001"
     assert exc_info.value.category is ErrorCategory.API
+    assert exc_info.value.log_level == logging.WARNING
     assert cache_store.get_current_pointer.await_count == 3
 
 
@@ -224,14 +226,18 @@ async def get_morning_brief_never_built(cache_store):
 
 
 @pytest.mark.parametrize(
-    "stored",
+    ("stored", "cause"),
     [
-        pytest.param("[{", id="not_json"),
-        pytest.param('[{"event_id": "00000000-0000-0000-0000-00000000000a"}]', id="missing_key"),
-        pytest.param("[1]", id="not_a_record"),
+        pytest.param("[{", json.JSONDecodeError, id="not_json"),
+        pytest.param('[{"event_id": "not-a-uuid"}]', ValueError, id="invalid_value"),
+        pytest.param(
+            '[{"event_id": "00000000-0000-0000-0000-00000000000a"}]', KeyError, id="missing_key"
+        ),
+        pytest.param("[1]", TypeError, id="not_a_record"),
+        pytest.param('[{"event_id": 5}]', AttributeError, id="wrong_type"),
     ],
 )
-async def get_morning_brief_unparsable_version(cache_store, stored):
+async def get_morning_brief_unparsable_version(cache_store, stored, cause):
     cache_store.read_cache_version.return_value = stored
 
     with pytest.raises(ParseError) as exc_info:
@@ -239,6 +245,7 @@ async def get_morning_brief_unparsable_version(cache_store, stored):
 
     assert exc_info.value.error_code == "COMMON-6000"
     assert exc_info.value.category is ErrorCategory.API
+    assert type(exc_info.value.__cause__) is cause
 
 
 async def _get(query: str) -> httpx.Response:

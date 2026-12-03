@@ -2,6 +2,8 @@
 (registry: docs/api.md Appendix). Error classes in app/common/errors.py and per-module
 errors.py files reference these instead of literals."""
 
+MALFORMED_REQUEST = "COMMON-4000"  # Request body is not valid JSON
+VALIDATION_FAILED = "COMMON-4001"  # Request fields failed validation
 INTERNAL_ERROR = "COMMON-5000"  # Unexpected failure inside SAPI
 SERVICE_UNAVAILABLE = (
     "COMMON-5001"  # SAPI-controlled tools or services unreachable, or not initialized yet
@@ -16,6 +18,5 @@ LLM_SCHEMA_VIOLATION = "COMMON-7004"  # LLM response did not match the output sc
 LLM_REQUEST_REJECTED = "COMMON-7005"  # LLM provider rejected the request itself
 DATABASE_ERROR = "COMMON-8000"  # Database failure other than an unreachable database
 UNIQUE_CONSTRAINT_VIOLATED = "COMMON-8001"  # Write violated a unique constraint
-MALFORMED_REQUEST = "COMMON-4000"  # Request body is not valid JSON
-VALIDATION_FAILED = "COMMON-4001"  # Request fields failed validation
+
 CACHE_UNAVAILABLE = "SAPI-5001"  # Morning Brief cache has no current version

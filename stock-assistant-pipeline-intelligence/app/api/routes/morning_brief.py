@@ -83,7 +83,7 @@ def _parse_records(version: int, raw: str) -> list[ScoreCacheRecord]:
     """
     try:
         return [ScoreCacheRecord.from_dict(values) for values in json.loads(raw)]
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ParseError(
             f"cache version {version} could not be parsed: {exc!r}", category=ErrorCategory.API
         ) from exc

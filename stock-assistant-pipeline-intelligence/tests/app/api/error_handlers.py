@@ -83,8 +83,12 @@ async def request_validation_error_handler_validation_failed():
     assert response.status_code == 400
     body = json.loads(bytes(response.body))
     assert body["error_code"] == "COMMON-4001"
-    assert [error["field"] for error in body["detail"]["errors"]] == ["stocks", "k"]
-    assert all(error["issue"] for error in body["detail"]["errors"])
+    assert body["detail"] == {
+        "errors": [
+            {"field": "stocks", "issue": "Field required"},
+            {"field": "k", "issue": "Input should be less than or equal to 50"},
+        ]
+    }
 
 
 async def request_validation_error_handler_malformed_request():

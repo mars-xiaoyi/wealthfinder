@@ -70,32 +70,46 @@ async def read_cache_version_missing(state_client):
     assert await ScoreCacheStore().read_cache_version(7) is None
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        pytest.param(redis.exceptions.ConnectionError("refused"), id="connection_error"),
-        pytest.param(redis.exceptions.TimeoutError("timed out"), id="timeout"),
-    ],
-)
-@pytest.mark.parametrize(
-    "read",
-    [
-        pytest.param(lambda store: store.get_current_version(), id="get_current_version"),
-        pytest.param(lambda store: store.get_current_pointer(), id="get_current_pointer"),
-        pytest.param(lambda store: store.read_cache_version(7), id="read_cache_version"),
-    ],
-)
-async def read_redis_unreachable(state_client, read, error):
-    """Every read reports an unreachable Redis as a SAPI error, whichever command it sends."""
-    state_client.get.side_effect = error
-    state_client.mget.side_effect = error
+REDIS_UNREACHABLE_ERRORS = [
+    pytest.param(redis.exceptions.ConnectionError("refused"), id="connection_error"),
+    pytest.param(redis.exceptions.TimeoutError("timed out"), id="timeout"),
+]
 
-    with pytest.raises(ServiceUnavailableError) as exc_info:
-        await read(ScoreCacheStore())
 
+def _assert_redis_unreachable(exc_info, error):
     assert exc_info.value.error_code == "COMMON-5001"
     assert exc_info.value.category is ErrorCategory.REDIS
     assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
+async def get_current_version_redis_unreachable(state_client, error):
+    state_client.get.side_effect = error
+
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        await ScoreCacheStore().get_current_version()
+
+    _assert_redis_unreachable(exc_info, error)
+
+
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
+async def get_current_pointer_redis_unreachable(state_client, error):
+    state_client.mget.side_effect = error
+
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        await ScoreCacheStore().get_current_pointer()
+
+    _assert_redis_unreachable(exc_info, error)
+
+
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
+async def read_cache_version_redis_unreachable(state_client, error):
+    state_client.get.side_effect = error
+
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        await ScoreCacheStore().read_cache_version(7)
+
+    _assert_redis_unreachable(exc_info, error)
 
 
 async def incr_version_counter_success(state_client):
