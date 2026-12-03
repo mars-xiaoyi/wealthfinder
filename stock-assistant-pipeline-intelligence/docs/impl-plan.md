@@ -737,14 +737,14 @@ This document does not introduce new design — every ticket below implements so
 **Status:** Created
 **Depends on:** Scoring: Rule Score & Persist (for `event_scores`, `EventScoreRepository`); Scoring: Brief Summary (for `Event.brief_summary`)
 **Scope:** Build one cache version at startup from every scored Event above the noise threshold and inside the retention window, ranked with recency applied (impl.md §14.1 `build_initial_version()`/`_build_full()`, §14.3, §14.4, §14.5, §10.4, §16; design rationale: design.md §6.1, §6.3–§6.6).
-- `app/config.py`: `CacheConfig.noise_filter_threshold`/`recency_decay_lambda`/`retention_days`/`full_fetch_page_size`.
+- `app/config.py`: `ScoreCacheConfig.noise_filter_threshold`/`recency_decay_lambda`/`retention_days`/`full_fetch_page_size`.
 - `app/redis/state_client.py`: `get()`, `incr()` (§6.2) — `multi_exec()` already exists.
-- `app/persistent/cache_store.py`: `CacheStore` + `create_cache_store()`/`get_cache_store()` — the write side only: `get_current_version()`, `incr_version_counter()`, `write_cache_version()` (§10.4).
+- `app/persistent/score_cache_store.py`: `ScoreCacheStore` + `create_score_cache_store()`/`get_score_cache_store()` — the write side only: `get_current_version()`, `incr_version_counter()`, `write_cache_version()` (§10.4).
 - `app/persistent/event_score_repository.py`: `fetch_scores()` — the keyset-paginated full fetch only (`event_ids=None`), filtered to the retention window (§10.3); `alembic/versions/004_index_event_scores_scored_aggregation_updated_at.py`: the index for that filter (§17).
 - `app/persistent/event_repository.py`: `fetch_events()`, in chunks of `CACHE_FULL_FETCH_PAGE_SIZE` (§10.2).
-- `app/cache/recency.py`: `apply_recency()`, `ranking_key()` (§14.3).
-- `app/cache/cache_service.py`: `CacheEventDetail`, `CacheLLMScoreDetail`, `CacheScoreDetail`, `CacheRecord` with `to_dict()` only; `Candidate`, `_build_candidate_records()`, `_incremental_merge()`, `_drop_expired()`; `CacheService` + singleton — `build_initial_version()`, `_build_full()`, `_to_cache_record()`, `_write_new_version()` (UTF-8 JSON via `ensure_ascii=False`) (§14.1, §14.3, §14.4, §14.5).
-- `app/main.py`: `create_cache_store()`, `create_cache_service()`, and the startup call, logging CRITICAL `Cache: startup build failed` and continuing on failure (§16).
+- `app/score_cache/recency_helper.py`: `apply_recency()`, `ranking_key()` (§14.3).
+- `app/score_cache/score_cache_service.py`: `ScoreCacheEventDetail`, `ScoreCacheLLMScoreDetail`, `ScoreCacheScoreDetail`, `ScoreCacheRecord` with `to_dict()` only; `Candidate`, `_build_candidate_records()`, `_incremental_merge()`, `_drop_expired()`; `ScoreCacheService` + singleton — `build_initial_version()`, `_build_full()`, `_to_cache_record()`, `_write_new_version()` (UTF-8 JSON via `ensure_ascii=False`) (§14.1, §14.3, §14.4, §14.5).
+- `app/main.py`: `create_score_cache_store()`, `create_score_cache_service()`, and the startup call, logging CRITICAL `Cache: startup build failed` and continuing on failure (§16).
 **Acceptance criteria** (per impl.md §10.4, §14.1, §14.3, §14.5, §16):
 - No existing version: one version holding every `event_scores` row above `NOISE_FILTER_THRESHOLD` whose `aggregation_updated_at` is inside `CACHE_RETENTION_DAYS`, sorted by `ranking_key()`; zero rows still produces an empty, built version. A high-scoring Event just outside the window is left out, one just inside it is kept, and the full fetch reads only scores inside the window.
 - An existing version (Redis survived a restart) is left untouched.
@@ -766,16 +766,16 @@ This document does not introduce new design — every ticket below implements so
 ### API: `GET /v1/morning-brief` (M)
 
 **Status:** Created
-**Depends on:** Cache: Startup Full Build (for `CacheStore`, `CacheRecord`, and a built version)
+**Depends on:** Cache: Startup Full Build (for `ScoreCacheStore`, `ScoreCacheRecord`, and a built version)
 **Scope:** Serve the Morning Brief from the current cache version, as built — no re-scoring per request (impl.md §15.3, §15.4, §3.5, §10.4; api.md §3.3; design.md §6.3, §7).
-- `app/config.py`: `CacheConfig.top_k_default`.
+- `app/config.py`: `ScoreCacheConfig.top_k_default`.
 - `app/redis/state_client.py`: `mget()` (§6.2).
-- `app/persistent/cache_store.py`: `CachePointer`, `get_current_pointer()`, `read_cache_version()`, and the Redis-error translation (`_read()`, and in `get_current_pointer()`) (§10.4).
-- `app/cache/cache_service.py`: `from_dict()` on `CacheRecord` and its nested types (§14.1).
+- `app/persistent/score_cache_store.py`: `ScoreCachePointer`, `get_current_pointer()`, `read_cache_version()`, and the Redis-error translation (`_read()`, and in `get_current_pointer()`) (§10.4).
+- `app/score_cache/score_cache_service.py`: `from_dict()` on `ScoreCacheRecord` and its nested types (§14.1).
 - `app/api/schemas.py`: `SourceListEntry`, `EventDetail`, `RuleScoreDetail`, `LLMScoreDetail`, `ScoreDetail`, `ScoredEventRecord`, `MorningBriefResponse` (§3.5).
 - `app/common/errors.py`: `MorningBriefCacheUnavailableError` (`SAPI-5001`), and the `COMMON-4000`/`COMMON-4001`/`COMMON-5000` codes the exception handlers return (§15.1, §15.4).
 - `app/main.py`: exception handlers for `RequestValidationError` (400, `COMMON-4000`/`4001`), `MorningBriefCacheUnavailableError` (503) and the general `Exception` catch-all (500 `COMMON-5000`) (§15.1).
-- `app/api/routes/morning_brief.py`: `get_morning_brief()` (§15.3), reading and parsing the current version through `CacheStore`.
+- `app/api/routes/morning_brief.py`: `get_morning_brief()` (§15.3), reading and parsing the current version through `ScoreCacheStore`.
 **Acceptance criteria** (per impl.md §10.4, §15.3, api.md §3.3):
 - The same cache version always returns the same Events in the same order and with the same scores — the route reads, it never recomputes recency.
 - Watchlist Events first, then the backfill of the best non-watchlist Events up to `k` — each group in the version's stored order, and the response keeps that order rather than re-sorting it as one list.
@@ -784,9 +784,9 @@ This document does not introduce new design — every ticket below implements so
 - A build replacing the version between the pointer read and the data read is retried (up to 3 pointer reads), never served as an empty brief; `cache_version`/`last_updated` always belong to the version actually served.
 - `get_current_pointer()` returns the version and its `last_updated` from one `MGET` — never a version paired with another build's timestamp.
 - Redis unreachable (connection or timeout, on any read) → 503 `COMMON-5001`, never a raw `redis` exception; an unanticipated error → 500 `COMMON-5000`.
-- `CacheRecord.to_dict()`/`from_dict()` round-trip losslessly.
+- `ScoreCacheRecord.to_dict()`/`from_dict()` round-trip losslessly.
 - The response never contains the three internal fields, and matches api.md §3.3 field for field.
-- Unit-tested against a fake `CacheStore`.
+- Unit-tested against a fake `ScoreCacheStore`.
 - Integration pass against real Postgres and Redis: seed `events`/`event_scores`, let the startup build write the version, then call the endpoint.
 **Docs:** impl.md §3.5, §6.2, §10.4, §14.1, §15.1, §15.3, §15.4, §16; api.md §3.3; design.md §6.3, §6.6, §7.2–§7.4.
 **Explicitly deferred:** parsing each version only once; anything that builds the cache.
@@ -794,19 +794,19 @@ This document does not introduce new design — every ticket below implements so
 
 ---
 
-### Cache: Parse Once with CacheReader (S)
+### Cache: Parse Once with ScoreCacheReader (S)
 
 **Status:** Created
 **Depends on:** API: `GET /v1/morning-brief` (for the route, `read_cache_version()`, `from_dict()`)
 **Scope:** Parse each cache version at most once, and hand a freshly written version to the API without a parse (impl.md §14.8).
-- `app/cache/cache_reader.py`: `CacheReader` + `create_cache_reader()`/`get_cache_reader()` — `prime()` and `get_records()` (§14.8); `main.py` creates it after `CacheStore` (§16).
-- `CacheService._write_new_version()`: calls `CacheReader.prime()` after a successful write (§14.5).
-- `get_morning_brief()`: reads records through `CacheReader.get_records()` (§15.3).
+- `app/score_cache/score_cache_reader.py`: `ScoreCacheReader` + `create_score_cache_reader()`/`get_score_cache_reader()` — `prime()` and `get_records()` (§14.8); `main.py` creates it after `ScoreCacheStore` (§16).
+- `ScoreCacheService._write_new_version()`: calls `ScoreCacheReader.prime()` after a successful write (§14.5).
+- `get_morning_brief()`: reads records through `ScoreCacheReader.get_records()` (§15.3).
 **Acceptance criteria** (per impl.md §14.5, §14.8, §15.3):
 - Requests for a version already held never read Redis for its data; a version not held (e.g. after a restart) is read and parsed once, then reused.
-- After each successful write `CacheReader` holds that version's records without any parse; a failed write primes nothing.
+- After each successful write `ScoreCacheReader` holds that version's records without any parse; a failed write primes nothing.
 - Requests never change the shared records.
-- Unit-tested against a fake `CacheStore`.
+- Unit-tested against a fake `ScoreCacheStore`.
 - Integration pass against real Postgres and Redis: after the startup build, repeated requests for the same version make no data read.
 **Docs:** impl.md §14.5, §14.8, §15.3, §16; design.md §7.2.
 
@@ -815,12 +815,12 @@ This document does not introduce new design — every ticket below implements so
 ### Cache: Consume Scores & Incremental Build (M)
 
 **Status:** Created
-**Depends on:** Cache: Parse Once with CacheReader (for `prime()`, and through it `read_cache_version()`/`from_dict()`); Scoring: Rule Score & Persist (for `stream:event_scored`)
+**Depends on:** Cache: Parse Once with ScoreCacheReader (for `prime()`, and through it `read_cache_version()`/`from_dict()`); Scoring: Rule Score & Persist (for `stream:event_scored`)
 **Scope:** Consume `stream:event_scored` and build a new cache version per batch, incrementally (impl.md §14.1 `build_new_version()`, §14.2, §14.4; design.md §6.1, §6.2, §6.4).
-- `app/config.py`: `CacheConfig.batch_timeout_ms`/`consumer_name` — no batch-size setting (§14.2).
+- `app/config.py`: `ScoreCacheConfig.batch_timeout_ms`/`consumer_name` — no batch-size setting (§14.2).
 - `app/persistent/event_score_repository.py`: `fetch_scores(event_ids)` — the by-id branch (§10.3).
-- `app/cache/cache_service.py`: `build_new_version()` with step 1's fallback to `_build_full()` and `_drop_expired()` after the merge, `_refresh_cached_records()` (§14.1, §14.4).
-- `app/cache/cache_consumer.py`: `CacheConsumer` with a single serial loop — `read_from()` reading everything pending (no `COUNT`), coalesced until `CACHE_BATCH_TIMEOUT_MS` after the first message, `build_new_version()` in `try`/`except` (`cache_build_failed`), batch ACK; no reclaim yet (§14.2).
+- `app/score_cache/score_cache_service.py`: `build_new_version()` with step 1's fallback to `_build_full()` and `_drop_expired()` after the merge, `_refresh_cached_records()` (§14.1, §14.4).
+- `app/score_cache/score_cache_consumer.py`: `ScoreCacheConsumer` with a single serial loop — `read_from()` reading everything pending (no `COUNT`), coalesced until `CACHE_BATCH_TIMEOUT_MS` after the first message, `build_new_version()` in `try`/`except` (`cache_build_failed`), batch ACK; no reclaim yet (§14.2).
 - `app/main.py`: the consumer started as a plain Task in `layer_tasks`, after the startup build (§16).
 **Acceptance criteria** (per impl.md §14.1, §14.2, §14.4, §14.7):
 - A batch of new scores produces exactly one new version, sorted by `ranking_key()`, with every other cached Event's recency refreshed from its stored inputs — no DB read beyond the batch.
@@ -830,7 +830,7 @@ This document does not introduce new design — every ticket below implements so
 - Builds never run concurrently.
 - A trickle of single messages is coalesced: one build per `CACHE_BATCH_TIMEOUT_MS` since the first message, however many messages arrived — not one build per message.
 - After a failed startup build, the first batch finds no version and does the full build instead — every scored Event above the threshold is in the cache, not just that batch; if that full build fails too, the batch stays un-ACKed and the next one tries again.
-- Unit-tested against fake repositories and `CacheStore`.
+- Unit-tested against fake repositories and `ScoreCacheStore`.
 - Integration pass against real Postgres and Redis: seed `events`/`event_scores`, publish `stream:event_scored` directly, check the stored version and pointer across several batches, including one above and one below `NOISE_FILTER_THRESHOLD`.
 - Each successful build logs INFO `cache_build_completed` with `cache_version`, `records` and `latency_ms` (impl.md §14.5).
 **Docs:** impl.md §4.1, §10.3, §14.1, §14.2, §14.4, §14.5, §14.7, §16; design.md §6.1, §6.2, §6.4, §6.8.
@@ -843,8 +843,8 @@ This document does not introduce new design — every ticket below implements so
 **Status:** Created
 **Depends on:** Cache: Consume Scores & Incremental Build; Entity Analysis: Reclaim, Dead Letter & Schema-Version Check (for `autoclaim()`, `ReclaimedMessage`)
 **Scope:** Recover batches the Cache layer leaves un-ACKed, inside the single serial loop rather than a second coroutine, and dead-letter messages that keep failing or are malformed (missing or unrecognised `v`, missing or invalid `event_id`) (impl.md §14.2; §6.1's pattern, adapted).
-- `app/config.py`: `CacheConfig.max_retry`.
-- `CacheConsumer._consumer_loop()`: every `STREAM_CLAIM_TIMEOUT_MS`, `autoclaim()` inline; dead-letter at `CACHE_MAX_RETRY` to `stream:cache_dead_letter`; merge the remaining reclaimed ids into the same batch as `read_from()`; the message shape check (`v` and `event_id`) on both paths.
+- `app/config.py`: `ScoreCacheConfig.max_retry`.
+- `ScoreCacheConsumer._consumer_loop()`: every `STREAM_CLAIM_TIMEOUT_MS`, `autoclaim()` inline; dead-letter at `CACHE_MAX_RETRY` to `stream:cache_dead_letter`; merge the remaining reclaimed ids into the same batch as `read_from()`; the message shape check (`v` and `event_id`) on both paths.
 **Acceptance criteria** (per impl.md §6.1, §14.2):
 - A batch left un-ACKed by a failed build is reclaimed and built after `STREAM_CLAIM_TIMEOUT_MS`.
 - Reclaimed and freshly read ids go into one build — at most one new version per loop iteration.
@@ -862,11 +862,11 @@ This document does not introduce new design — every ticket below implements so
 **Status:** Created
 **Depends on:** Cache: Consume Scores & Incremental Build
 **Scope:** Periodically delete cache versions left behind by a crash or a failed delete (impl.md §14.6; design.md §12.1 Orphaned Cache Cleanup).
-- `app/config.py`: `CacheConfig.orphan_cleanup_interval_s`.
+- `app/config.py`: `ScoreCacheConfig.orphan_cleanup_interval_s`.
 - `app/redis/state_client.py`: `delete()` (§6.2) — `scan()` already exists (Aggregation: Flush Active Events & Publish).
-- `CacheStore.scan_orphaned_versions()` (§10.4).
-- `CacheService.orphan_cleanup_loop()` (§14.6).
-- `CacheConsumer.start()`: runs `_consumer_loop()` and `orphan_cleanup_loop()` in one `asyncio.TaskGroup` (§14.2).
+- `ScoreCacheStore.scan_orphaned_versions()` (§10.4).
+- `ScoreCacheService.orphan_cleanup_loop()` (§14.6).
+- `ScoreCacheConsumer.start()`: runs `_consumer_loop()` and `orphan_cleanup_loop()` in one `asyncio.TaskGroup` (§14.2).
 **Acceptance criteria** (per impl.md §14.6):
 - Every `CACHE_ORPHAN_CLEANUP_INTERVAL_S`, every version key older than the current version is deleted; `morning_brief:version_counter` is never touched.
 - A build committing during a sweep (the pointer moves to a newer version after the sweep read it) never has its new version deleted — versions at or above the one read are left for a later sweep.
@@ -886,7 +886,7 @@ This document does not introduce new design — every ticket below implements so
 - `app/main.py`: register `"cache"` with `_make_monitored()`.
 - `app/api/routes/health.py`: `layers.cache` reflects whether its Task is running; no `layers.*` field is hardcoded any more.
 **Acceptance criteria** (per impl.md §15.2, §16; api.md §3.2):
-- A crash in `CacheConsumer.start()` logs `layer_task_crashed` and restarts the Task on the same consumer instance; a cancelled Task is never restarted.
+- A crash in `ScoreCacheConsumer.start()` logs `layer_task_crashed` and restarts the Task on the same consumer instance; a cancelled Task is never restarted.
 - With everything up, `GET /v1/health` returns `healthy`, `HTTP 200`, all four `layers.*` `ok`.
 - Any one layer's Task down → `degraded`, `HTTP 200`, with only that layer `error`.
 - The Health Check ticket's integration cases re-run: each Postgres/Redis stop or pause gives `unhealthy`, `HTTP 503`, with only the failed field `error`; recovery returns to `healthy`, `HTTP 200`, without restarting the app.
@@ -900,7 +900,7 @@ This document does not introduce new design — every ticket below implements so
 **Status:** Created
 **Depends on:** Cache: Consume Scores & Incremental Build (for `build_new_version()` and its no-version fallback)
 **Scope:** Let Admin rebuild the Morning Brief cache once a day so recency moves forward even with no new scores — `POST /v1/admin/morning-brief-refresh`, synchronous, with every cache build serialised by one lock (impl.md §14.9, §15.7; api.md §3.5; design.md §6.9).
-- `app/cache/cache_service.py`: `CacheService._build_lock` around `build_new_version()` and `build_initial_version()`; `build_new_version()`/`_build_full()`/`_write_new_version()` return the version written; an empty `event_ids` skips the DB reads (§14.1, §14.9).
+- `app/score_cache/score_cache_service.py`: `ScoreCacheService._build_lock` around `build_new_version()` and `build_initial_version()`; `build_new_version()`/`_build_full()`/`_write_new_version()` return the version written; an empty `event_ids` skips the DB reads (§14.1, §14.9).
 - `app/api/schemas.py`: `MorningBriefRefreshResponse` (§3.5).
 - `app/api/routes/morning_brief_refresh.py`: `post_morning_brief_refresh()` (§15.7), registered in `create_app()` (§15.1).
 **Acceptance criteria** (per impl.md §14.9, §15.7; api.md §3.5):
@@ -908,7 +908,7 @@ This document does not introduce new design — every ticket below implements so
 - A refresh during a score-triggered build waits for it — the two never overlap, and neither overwrites the other's version.
 - No version yet (failed startup build) → the refresh does the full build.
 - Redis unreachable → 503 `COMMON-5001`, nothing written, the previous version keeps serving.
-- Unit-tested against fake repositories and `CacheStore`, including the concurrent-build case.
+- Unit-tested against fake repositories and `ScoreCacheStore`, including the concurrent-build case.
 - Integration pass against real Redis/Postgres: call the endpoint directly (Admin is not involved), check the new version, its recency, and the pointer.
 **Docs:** impl.md §3.5, §14.1, §14.9, §15.1, §15.7; api.md §3.5; design.md §6.9, §13.2.
 **Explicitly deferred:** Admin's `MORNING_BRIEF_REFRESH` job (`admin-tad.md` §3.6 — Admin's own implementation).

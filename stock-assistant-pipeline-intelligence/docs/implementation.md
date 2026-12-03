@@ -25,7 +25,7 @@
 11. [Entity Analysis Layer — `app/entity_analysis/`](#11-entity-analysis-layer--appentity_analysis)
 12. [Aggregation Layer — `app/aggregation/`](#12-aggregation-layer--appaggregation)
 13. [Scoring Layer — `app/scoring/`](#13-scoring-layer--appscoring)
-14. [Cache Layer — `app/cache/`](#14-cache-layer--appcache)
+14. [Cache Layer — `app/score_cache/`](#14-cache-layer--appscore_cache)
 15. [API Layer — `app/api/`](#15-api-layer--appapi)
 16. [Service Entry Point — `app/main.py`](#16-service-entry-point--appmainpy)
 17. [Database Migrations — `alembic/`](#17-database-migrations--alembic)
@@ -134,11 +134,11 @@ sapi/
 │   │   ├── scoring_service.py           # ScoringService: score_event() business logic; Score Fusion; stale-data detection
 │   │   ├── scoring_consumer.py          # ScoringConsumer: XREADGROUP consumer; _in_process guard; WorkerPool dispatch; ACK/backoff
 │   │   └── rule_score.py                # Rule Score (excl. recency/direction) + Sentiment Aggregation (§5.6, §5.8)
-│   ├── cache/
-│   │   ├── cache_service.py             # CacheService: build_new_version() business logic; incremental merge; recency recomputation; atomic versioned replacement; orphan_cleanup_loop
-│   │   ├── cache_consumer.py            # CacheConsumer: XREADGROUP consumer; inline reclaim; dead-letter; batch ACK
-│   │   ├── recency.py                   # apply_recency(), ranking_key() — shared by the cache build and GET /v1/morning-brief (§14.3)
-│   │   └── cache_reader.py              # CacheReader: the current cache version, parsed once and reused by GET /v1/morning-brief (§14.8)
+│   ├── score_cache/
+│   │   ├── score_cache_service.py       # ScoreCacheService: build_new_version() business logic; incremental merge; recency recomputation; atomic versioned replacement; orphan_cleanup_loop
+│   │   ├── score_cache_consumer.py      # ScoreCacheConsumer: XREADGROUP consumer; inline reclaim; dead-letter; batch ACK
+│   │   ├── recency_helper.py            # apply_recency(), ranking_key() — shared by the cache build and GET /v1/morning-brief (§14.3)
+│   │   └── score_cache_reader.py        # ScoreCacheReader: the current cache version, parsed once and reused by GET /v1/morning-brief (§14.8)
 │   ├── api/
 │   │   ├── routes/
 │   │   │   ├── morning_brief.py         # GET /v1/morning-brief
@@ -166,7 +166,7 @@ sapi/
 │   │   ├── entity_event_repository.py   # EntityEventRepository: persist_entities(), fetch_entity_event() — entity_events reads/writes
 │   │   ├── event_repository.py          # EventRepository: persist_events(), fetch_event(), fetch_events(), fetch_aggregation_updated_at(), update_brief_summary() — events/event_entity_map reads/writes
 │   │   ├── event_score_repository.py    # EventScoreRepository: persist_score_if_not_stale(), fetch_scores() — event_scores reads/writes
-│   │   └── cache_store.py                # CacheStore: morning_brief:* key ownership — version counter, versioned SET/DEL, orphan scan (§10.4)
+│   │   └── score_cache_store.py         # ScoreCacheStore: morning_brief:* key ownership — version counter, versioned SET/DEL, orphan scan (§10.4)
 │   ├── models/
 │   │   ├── versioned_metadata.py        # VersionedMetadata[T] (no serialization method — each write site builds its own dict) — shared by entity_event.py/event.py/event_score.py
 │   │   ├── entity_event.py              # EventTypeEnum/SentimentEnum (§3.1) + AnalysisOutcome (EntityAnalysisSkill's output schema, §8.2) + EntityEvent — the entity_events row itself: Skill-output hand-off, persist target, and read-back shape (§11.1, §12.1)
@@ -576,11 +576,11 @@ class ScoringConfig:
 
 > **Config is loaded once at startup, not live-reloadable.** PRD §12.1 marks the `EVENT_TYPE_WEIGHT_*` family "Hot-reload: Yes", but `load_config()` runs once; the only runtime-refreshed value is `source:config` (§1.5/§13.5), which is Admin-backed Redis state. Runtime reload (e.g. `SIGHUP`) is out of scope.
 
-#### Class: `CacheConfig`
+#### Class: `ScoreCacheConfig`
 
 ```python
 @dataclass
-class CacheConfig:
+class ScoreCacheConfig:
     batch_timeout_ms: int                    # env: CACHE_BATCH_TIMEOUT_MS
     max_retry: int                           # env: CACHE_MAX_RETRY
     noise_filter_threshold: float            # env: NOISE_FILTER_THRESHOLD
@@ -607,7 +607,7 @@ class AppConfig:
     entity_analysis: EntityAnalysisConfig
     aggregation: AggregationConfig
     scoring: ScoringConfig
-    cache: CacheConfig
+    score_cache: ScoreCacheConfig
 ```
 
 #### Function: `load_config() -> AppConfig`
@@ -1049,7 +1049,7 @@ Runs in `configure_logging()`'s chain just before `dict_tracebacks` (which repla
 
 Exposes a `DatabaseClient` class encapsulating the `asyncpg` pool and retry logic. Business code calls methods on it; the pool and config are never passed around. Mirrors SADI's `DatabaseClient` (`stock-assistant-data-ingestion/docs/implementation.md` §5.1); retry/exception contract: system-design.md §12.1.
 
-**Module-level singleton.** This is the shape of every process-wide resource in SAPI (`DatabaseClient`, `RedisStreamClient`/`RedisStateClient` §6, `LLMAdapter` §7.3, `HKStockListCache` §4.2, `EventAggregationStore` §12.5, `CacheStore` §10.4, `NewsClient`/`AdminClient` §9, the repositories §10) and of each layer's `Service` (§11.1/§12.1/§13.1/§14.1): `create_X()` constructs and registers it once, and consumers call `get_X()` directly, like `get_config()`. `main.py` (§16) decides construction order where data dependencies exist. Skills and `WorkerPool` instances are layer-owned: constructed in `main.py` and passed to their layer's `Consumer` (§16).
+**Module-level singleton.** This is the shape of every process-wide resource in SAPI (`DatabaseClient`, `RedisStreamClient`/`RedisStateClient` §6, `LLMAdapter` §7.3, `HKStockListCache` §4.2, `EventAggregationStore` §12.5, `ScoreCacheStore` §10.4, `NewsClient`/`AdminClient` §9, the repositories §10) and of each layer's `Service` (§11.1/§12.1/§13.1/§14.1): `create_X()` constructs and registers it once, and consumers call `get_X()` directly, like `get_config()`. `main.py` (§16) decides construction order where data dependencies exist. Skills and `WorkerPool` instances are layer-owned: constructed in `main.py` and passed to their layer's `Consumer` (§16).
 
 Every `get_X()` raises `ServiceUnavailableError` (`app/common/errors.py`) if called before its `create_X()` counterpart has run — reusing the same exception type a genuinely unreachable DB/Redis raises (§5.2, §15.1), since both mean "this resource is not currently usable" and a caller has no way to (or need to) tell the two apart.
 
@@ -1481,7 +1481,7 @@ Per system-design.md §12.1 "RedisStreamClient Reconnect": `read_from()`/`ack()`
 
 `autoclaim()` alone (§6.1 above) is not sufficient — something has to call it periodically, decide when a reclaimed message has exhausted its retries, and route it to that layer's Dead Letter Stream. All four layers (§11–§14) implement the *same* pattern, specified once here rather than four times:
 
-- **`config.consumer_name`** — each layer's own config (`EntityAnalysisConfig`/`AggregationConfig`/`ScoringConfig`/`CacheConfig`, §4.1) carries a `consumer_name` field, sourced from the `HOSTNAME` env var with a layer-specific fallback string for local/docker-compose runs (§4.1's note), so it's automatically unique per pod under horizontal scaling with no operator action required. Passed as the `consumer` argument to every `read_from()`/`autoclaim()` call that layer makes.
+- **`config.consumer_name`** — each layer's own config (`EntityAnalysisConfig`/`AggregationConfig`/`ScoringConfig`/`ScoreCacheConfig`, §4.1) carries a `consumer_name` field, sourced from the `HOSTNAME` env var with a layer-specific fallback string for local/docker-compose runs (§4.1's note), so it's automatically unique per pod under horizontal scaling with no operator action required. Passed as the `consumer` argument to every `read_from()`/`autoclaim()` call that layer makes.
 - **`_reclaim_loop()`** — a coroutine each layer's `start()` runs alongside its main consumer loop in one `asyncio.TaskGroup` (Layer Supervision, below) (**except Cache Layer — see §14.2's note; its reclaim step runs inside the single serial loop, not as a separate coroutine**). Wakes every `STREAM_CLAIM_TIMEOUT_MS` milliseconds and calls `autoclaim(stream, group, config.consumer_name, min_idle_ms=STREAM_CLAIM_TIMEOUT_MS, count=<layer's batch size>)`. The loop body is wrapped in `except Exception` (not bare `except:`, so `asyncio.CancelledError` still propagates for shutdown) that logs a warning and does not re-raise; Coroutine Monitoring (§16) is the backstop.
 - **Per-message isolation, in both loops.** Each message from a `read_from()` or `autoclaim()` batch is handled — shape check, in-flight skip, retry-exhaustion check, routing — inside its own `except Exception` that logs a WARNING `<layer>_message_handling_failed` with `message_id` and `exc_info` and leaves that message un-ACKed (Redis unreachable is re-raised to the loop instead, Reconnect behaviour above), so one message's failure never abandons the rest of its batch (on the reclaim path, every message in the batch has already had its `delivery_count` incremented by `autoclaim()`, so an abandoned batch would push healthy messages toward dead-lettering unprocessed).
 - **Routing order, per message:** the shape check (above); then the in-flight skip (the layer's check-then-insert entry point, below), which leaves a message whose item is still being processed un-ACKed; then the retry-exhaustion check; then processing. The in-flight skip comes before the retry-exhaustion check so a message that is still being processed is never dead-lettered under it; the processing in flight ACKs it.
@@ -1514,7 +1514,7 @@ If either loop raises, the group cancels the other and waits for it before raisi
 
 Wraps a second, independent `redis.asyncio.Redis` connection (constructed from `config.redis.state_url`) for every non-stream key in system-design.md §11.2–§11.4.
 
-**A thin, generic wrapper with no business logic.** Key-specific logic lives with its owner: `EventAggregationStore` (§12.5), `get_source_weights()`/`count_active_sources()` (§13.5), `CacheStore` (§10.4). The HK Stock List (§4.2) doesn't use Redis.
+**A thin, generic wrapper with no business logic.** Key-specific logic lives with its owner: `EventAggregationStore` (§12.5), `get_source_weights()`/`count_active_sources()` (§13.5), `ScoreCacheStore` (§10.4). The HK Stock List (§4.2) doesn't use Redis.
 
 #### Class: `RedisStateClient`
 
@@ -1539,7 +1539,7 @@ class RedisStateClient:
     async def close(self) -> None: ...
 ```
 
-**Module-level singleton** (§5.1's pattern), constructed via `create_state_client(redis_url: str) -> RedisStateClient` (PING on startup, same as `RedisStreamClient`); `get_redis_state_client()` is what `EventAggregationStore` (§12.5), `CacheStore` (§10.4), `get_source_weights()`/`count_active_sources()` (§13.5), and any other consumer call directly.
+**Module-level singleton** (§5.1's pattern), constructed via `create_state_client(redis_url: str) -> RedisStateClient` (PING on startup, same as `RedisStreamClient`); `get_redis_state_client()` is what `EventAggregationStore` (§12.5), `ScoreCacheStore` (§10.4), `get_source_weights()`/`count_active_sources()` (§13.5), and any other consumer call directly.
 
 | Method | Wraps | Notes |
 |---|---|---|
@@ -1547,7 +1547,7 @@ class RedisStateClient:
 | `mget` | `MGET` | One atomic read of several keys, in order; `None` for a missing key |
 | `hget`/`hgetall`/`hmget`/`hlen` | `HGET`/`HGETALL`/`HMGET`/`HLEN` | `hgetall` returns `None` if the key doesn't exist (vs. redis-py's empty-dict default) so callers can distinguish "no such key" from "empty hash" |
 | `scan(pattern)` | `SCAN` (cursor loop, collected) | Returns the full matching key list, each key once (SCAN may return a key more than once) — every current caller (§12.5, §10.4) consumes the whole result anyway, so there's no streaming/cursor-exposing variant |
-| `multi_exec(build)` | `MULTI`/`EXEC` | `build` receives a `redis.asyncio.client.Pipeline` and queues commands on it (`pipe.set(...)`, `pipe.delete(...)`, `pipe.rename(...)`, ...) — nothing is sent to Redis until `EXEC`, so every queued command commits atomically together. This is the primitive `CacheStore.write_cache_version()` (§10.4) builds its atomic swap on |
+| `multi_exec(build)` | `MULTI`/`EXEC` | `build` receives a `redis.asyncio.client.Pipeline` and queues commands on it (`pipe.set(...)`, `pipe.delete(...)`, `pipe.rename(...)`, ...) — nothing is sent to Redis until `EXEC`, so every queued command commits atomically together. This is the primitive `ScoreCacheStore.write_cache_version()` (§10.4) builds its atomic swap on |
 | `ping()` | `PING` | Live connectivity check for `GET /v1/health` (§15.2); raises redis errors untranslated |
 
 ---
@@ -3085,7 +3085,7 @@ async def fetch_event(self, event_id: UUID) -> Optional[Event]:
 
 #### Method: `fetch_events(event_ids: list[UUID]) -> list[Event]`
 
-`CacheService.build_new_version()`'s (§14.1) batch read of the `Event` half of each candidate, kept separate from `EventScoreRepository.fetch_scores()` (§10.3) so each repository stays inside its own table (rule 9). It fetches exactly the `event_id`s given; there is deliberately no full-scan mode.
+`ScoreCacheService.build_new_version()`'s (§14.1) batch read of the `Event` half of each candidate, kept separate from `EventScoreRepository.fetch_scores()` (§10.3) so each repository stays inside its own table (rule 9). It fetches exactly the `event_id`s given; there is deliberately no full-scan mode.
 
 ```python
 _SELECT_EVENTS_SQL = "SELECT * FROM events WHERE event_id = ANY($1)"
@@ -3312,9 +3312,9 @@ async def fetch_scored_aggregation_updated_at(self, event_id: UUID) -> Optional[
 
 #### Method: `fetch_scores(event_ids: Optional[list[UUID]] = None, page_size: int = 1000, aggregation_updated_since: Optional[datetime] = None) -> list[EventScore]`
 
-`CacheService`'s (§14.1) read of which Events have been scored: `event_ids=None` is the full fetch (only `_build_full()`): every score whose `scored_aggregation_updated_at` is at or after `aggregation_updated_since`, the retention cutoff `CacheService` computes (§14.4). A list is the incremental fetch (`build_new_version()`; `page_size` and `aggregation_updated_since` unused). Reads only `event_scores` (no join); `CacheService` fetches the `Event` rows via `EventRepository.fetch_events()` (§10.2). Reuses `_row_to_event_score()`.
+`ScoreCacheService`'s (§14.1) read of which Events have been scored: `event_ids=None` is the full fetch (only `_build_full()`): every score whose `scored_aggregation_updated_at` is at or after `aggregation_updated_since`, the retention cutoff `ScoreCacheService` computes (§14.4). A list is the incremental fetch (`build_new_version()`; `page_size` and `aggregation_updated_since` unused). Reads only `event_scores` (no join); `ScoreCacheService` fetches the `Event` rows via `EventRepository.fetch_events()` (§10.2). Reuses `_row_to_event_score()`.
 
-The full fetch is keyset-paginated on `event_id` (indexed via `uq_event_scores_event_id`, §17): `event_scores` grows over the service's lifetime, and keyset pagination costs the same on every page, unlike `OFFSET`. `CacheService` passes `self._config.full_fetch_page_size` (`CACHE_FULL_FETCH_PAGE_SIZE`, §4.1); the default is `1000`.
+The full fetch is keyset-paginated on `event_id` (indexed via `uq_event_scores_event_id`, §17): `event_scores` grows over the service's lifetime, and keyset pagination costs the same on every page, unlike `OFFSET`. `ScoreCacheService` passes `self._config.full_fetch_page_size` (`CACHE_FULL_FETCH_PAGE_SIZE`, §4.1); the default is `1000`.
 
 ```python
 _SELECT_EVENT_SCORES_BY_IDS_SQL = "SELECT * FROM event_scores WHERE event_id = ANY($1)"
@@ -3342,9 +3342,9 @@ async def fetch_scores(self, event_ids: Optional[list[UUID]] = None, page_size: 
 
 ---
 
-### 10.4 `app/persistent/cache_store.py` — `CacheStore`
+### 10.4 `app/persistent/score_cache_store.py` — `ScoreCacheStore`
 
-Owns the `morning_brief:*` key names, built on `RedisStateClient`'s generic primitives (§6.2). It lives in `app/persistent/` as a data-access component like the DB repositories; `CacheService` (§14.1) is its only consumer.
+Owns the `morning_brief:*` key names, built on `RedisStateClient`'s generic primitives (§6.2). It lives in `app/persistent/` as a data-access component like the DB repositories; `ScoreCacheService` (§14.1) is its only consumer.
 
 ```python
 _VERSION_COUNTER_KEY = "morning_brief:version_counter"
@@ -3355,12 +3355,12 @@ def _version_key(version: int) -> str:
     return f"morning_brief:v{version}"
 
 @dataclass(frozen=True)
-class CachePointer:
+class ScoreCachePointer:
     """The current cache version and the time it was built, read together (get_current_pointer())."""
     version: int
     last_updated: datetime
 
-class CacheStore:
+class ScoreCacheStore:
     def __init__(self):
         self._state_client = get_redis_state_client()   # §6.2
 
@@ -3405,7 +3405,7 @@ class CacheStore:
         """GET morning_brief:v{version} — raw JSON string, parsed by the caller."""
         return await self._read(_version_key(version))
 
-    async def get_current_pointer(self) -> Optional[CachePointer]:
+    async def get_current_pointer(self) -> Optional[ScoreCachePointer]:
         """MGET current_version + last_updated in one atomic read — they're written in the same
         MULTI/EXEC, so the pair always matches. None before the first successful build. The
         API's read path (§15.3); get_current_version() stays for the build, which has no
@@ -3416,7 +3416,7 @@ class CacheStore:
             raise ServiceUnavailableError(f"Redis unreachable reading the cache pointer: {err}") from err
         if version_raw is None:
             return None
-        return CachePointer(version=int(version_raw), last_updated=datetime.fromisoformat(updated_raw))
+        return ScoreCachePointer(version=int(version_raw), last_updated=datetime.fromisoformat(updated_raw))
 
     async def scan_orphaned_versions(self, current_version: int) -> list[str]:
         """Version keys strictly older than current_version — feeds the periodic orphan
@@ -3431,20 +3431,20 @@ class CacheStore:
         return [k for k in keys if int(k.removeprefix("morning_brief:v")) < current_version]
 ```
 
-`CacheStore` is process-wide infrastructure (built on `RedisStateClient`, no constructor args of its own) — module-level singleton + getter (§5.1), same shape as `EventAggregationStore` (§12.5):
+`ScoreCacheStore` is process-wide infrastructure (built on `RedisStateClient`, no constructor args of its own) — module-level singleton + getter (§5.1), same shape as `EventAggregationStore` (§12.5):
 
 ```python
-_cache_store: Optional[CacheStore] = None
+_score_cache_store: Optional[ScoreCacheStore] = None
 
-def get_cache_store() -> CacheStore:
-    if _cache_store is None:
+def get_score_cache_store() -> ScoreCacheStore:
+    if _score_cache_store is None:
         raise ServiceUnavailableError("cache store is not initialized")
-    return _cache_store
+    return _score_cache_store
 
-def create_cache_store() -> CacheStore:
-    global _cache_store
-    _cache_store = CacheStore()
-    return _cache_store
+def create_score_cache_store() -> ScoreCacheStore:
+    global _score_cache_store
+    _score_cache_store = ScoreCacheStore()
+    return _score_cache_store
 ```
 
 > `write_cache_version()` takes `old_version` explicitly; `_write_new_version()` (§14.5) passes it.
@@ -4815,19 +4815,19 @@ def _translated_redis_errors() -> Iterator[None]:
 
 ---
 
-## 14. Cache Layer — `app/cache/`
+## 14. Cache Layer — `app/score_cache/`
 
-### 14.1 `app/cache/cache_service.py` — `CacheService`
+### 14.1 `app/score_cache/score_cache_service.py` — `ScoreCacheService`
 
-Split like the other layers (§11.1, §12.1, §13.1), along the batch boundary: `CacheService` is pure business logic: `build_initial_version()` (once, from `main.py`, §16), `build_new_version(event_ids)` (once per batch, and with an empty batch for the daily refresh, §14.9) and `orphan_cleanup_loop()`. `CacheConsumer` (§14.2) owns `stream:event_scored` consumption: the batching loop with inline reclaim, dead-letter routing and the batch ACK.
+Split like the other layers (§11.1, §12.1, §13.1), along the batch boundary: `ScoreCacheService` is pure business logic: `build_initial_version()` (once, from `main.py`, §16), `build_new_version(event_ids)` (once per batch, and with an empty batch for the daily refresh, §14.9) and `orphan_cleanup_loop()`. `ScoreCacheConsumer` (§14.2) owns `stream:event_scored` consumption: the batching loop with inline reclaim, dead-letter routing and the batch ACK.
 
 The build pipeline (§14.3–§14.5) pairs each `Event` with its `EventScore` by `event_id`, from two repository reads (`fetch_events()`, `fetch_scores()`, §10.2/§10.3) rather than a join (rule 9): `events: dict[UUID, Event]` plus `scores: list[EventScore]`. `_build_candidate_records()` (§14.3) is the only place that needs both halves.
 
-The cache's own record shape is typed: `CacheRecord`/`CacheEventDetail`/`CacheScoreDetail` mirror `ScoredEventRecord`/`EventDetail`/`ScoreDetail` (§3.5) plus three internal-only fields (§14.3), with `to_dict()`/`from_dict()` for the raw JSON in `write_cache_version()`/`read_cache_version()` (§14.5). They are local to `app/cache/cache_service.py`, like `GroupKey` (§12.3): a Redis-cache shape, not a DB row.
+The cache's own record shape is typed: `ScoreCacheRecord`/`ScoreCacheEventDetail`/`ScoreCacheScoreDetail` mirror `ScoredEventRecord`/`EventDetail`/`ScoreDetail` (§3.5) plus three internal-only fields (§14.3), with `to_dict()`/`from_dict()` for the raw JSON in `write_cache_version()`/`read_cache_version()` (§14.5). They are local to `app/score_cache/score_cache_service.py`, like `GroupKey` (§12.3): a Redis-cache shape, not a DB row.
 
 ```python
 @dataclass
-class CacheEventDetail:
+class ScoreCacheEventDetail:
     event_type_secondary: list[str]
     source_count: int
     source_list: list[EntitySource]           # §3.3
@@ -4845,7 +4845,7 @@ class CacheEventDetail:
         }
 
     @classmethod
-    def from_dict(cls, d: dict) -> "CacheEventDetail":
+    def from_dict(cls, d: dict) -> "ScoreCacheEventDetail":
         return cls(
             event_type_secondary=d["event_type_secondary"], source_count=d["source_count"],
             source_list=[EntitySource(**item) for item in d["source_list"]],
@@ -4854,7 +4854,7 @@ class CacheEventDetail:
         )
 
 @dataclass
-class CacheLLMScoreDetail:
+class ScoreCacheLLMScoreDetail:
     """The API's LLMScoreDetail shape (§3.5): EventScore.llm_score_detail's adjustment_reason
     plus its version and EventScore.scored_at, which a bare LLMScore doesn't carry."""
     adjustment_reason: str
@@ -4866,16 +4866,16 @@ class CacheLLMScoreDetail:
                 "scored_at": self.scored_at.isoformat()}
 
     @classmethod
-    def from_dict(cls, d: dict) -> "CacheLLMScoreDetail":
+    def from_dict(cls, d: dict) -> "ScoreCacheLLMScoreDetail":
         return cls(adjustment_reason=d["adjustment_reason"], score_version=d["score_version"],
                    scored_at=datetime.fromisoformat(d["scored_at"]))
 
 @dataclass
-class CacheScoreDetail:
+class ScoreCacheScoreDetail:
     stock_impact_score: float
     llm_fallback: bool
     rule_score_detail: RuleScore                 # §13.1 — unwrapped: no VersionedMetadata here, system-design.md §6.6 strips the version wrapper for the cache
-    llm_score_detail: CacheLLMScoreDetail          # above — stock_impact_score lives one level up, as in the API
+    llm_score_detail: ScoreCacheLLMScoreDetail          # above — stock_impact_score lives one level up, as in the API
     stored_base_rule_score: float               # internal-only — unsigned, pre-recency (§14.3)
     direction: int                                 # internal-only — §14.3's recency recompute input
 
@@ -4888,15 +4888,15 @@ class CacheScoreDetail:
         }
 
     @classmethod
-    def from_dict(cls, d: dict) -> "CacheScoreDetail":
+    def from_dict(cls, d: dict) -> "ScoreCacheScoreDetail":
         return cls(
             stock_impact_score=d["stock_impact_score"], llm_fallback=d["llm_fallback"],
-            rule_score_detail=RuleScore(**d["rule_score_detail"]), llm_score_detail=CacheLLMScoreDetail.from_dict(d["llm_score_detail"]),
+            rule_score_detail=RuleScore(**d["rule_score_detail"]), llm_score_detail=ScoreCacheLLMScoreDetail.from_dict(d["llm_score_detail"]),
             stored_base_rule_score=d["stored_base_rule_score"], direction=d["direction"],
         )
 
 @dataclass
-class CacheRecord:
+class ScoreCacheRecord:
     """One entry in the Morning Brief cache (§14.5). event/score carry three internal-only
     fields that ScoredEventRecord (§3.5) doesn't declare; Pydantic's default extra="ignore"
     drops them when get_morning_brief() (§15.3) validates a record."""
@@ -4908,8 +4908,8 @@ class CacheRecord:
     base_rule_score: float          # display — signed, recency-inclusive
     first_seen_at: datetime
     last_seen_at: datetime
-    event: CacheEventDetail
-    score: CacheScoreDetail
+    event: ScoreCacheEventDetail
+    score: ScoreCacheScoreDetail
 
     def to_dict(self) -> dict:
         return {
@@ -4921,43 +4921,43 @@ class CacheRecord:
         }
 
     @classmethod
-    def from_dict(cls, d: dict) -> "CacheRecord":
+    def from_dict(cls, d: dict) -> "ScoreCacheRecord":
         return cls(
             event_id=UUID(d["event_id"]), exchange=d["exchange"], stock_code=d["stock_code"],
             event_type_primary=d["event_type_primary"],
             abs_final_score=d["abs_final_score"], base_rule_score=d["base_rule_score"],
             first_seen_at=datetime.fromisoformat(d["first_seen_at"]), last_seen_at=datetime.fromisoformat(d["last_seen_at"]),
-            event=CacheEventDetail.from_dict(d["event"]), score=CacheScoreDetail.from_dict(d["score"]),
+            event=ScoreCacheEventDetail.from_dict(d["event"]), score=ScoreCacheScoreDetail.from_dict(d["score"]),
         )
 
 @dataclass
 class Candidate:
     """A record plus its stored (pre-recency) abs_final_score, which _incremental_merge()
     (§14.4) needs for the threshold check."""
-    record: CacheRecord
+    record: ScoreCacheRecord
     stored_abs_final_score: float
 
-class CacheService:
-    def __init__(self, config: CacheConfig):
+class ScoreCacheService:
+    def __init__(self, config: ScoreCacheConfig):
         self._event_repo = get_event_repository()               # §10.2 — Event reads
         self._event_score_repo = get_event_score_repository()  # §10.3 — EventScore reads
-        self._cache_store = get_cache_store()             # §10.4
+        self._score_cache_store = get_score_cache_store()             # §10.4
         self._config = config
         self._build_lock = asyncio.Lock()   # every build runs under it — score-triggered or the daily refresh (§14.9)
 
-    async def _refresh_cached_records(self, current_version: int) -> dict[UUID, CacheRecord]:
+    async def _refresh_cached_records(self, current_version: int) -> dict[UUID, ScoreCacheRecord]:
         """Recomputes recency for every Event already in the cache, with no DB read: parses the
-        cache's JSON via CacheRecord.from_dict() and calls apply_recency() (§14.3) from the
+        cache's JSON via ScoreCacheRecord.from_dict() and calls apply_recency() (§14.3) from the
         fixed, never-adjusted internal fields (aggregation_updated_at,
         score.stored_base_rule_score, score.direction) plus score.stock_impact_score.
         Recomputing from fixed values avoids compounding decay (§14.3). Returns
         {event_id: record} for _incremental_merge() (§14.4) as `current`."""
-        raw = await self._cache_store.read_cache_version(current_version)
+        raw = await self._score_cache_store.read_cache_version(current_version)
         if raw is None:   # evicted/expired between get_current_version() and this read
             return {}
         refreshed = {}
         for item in json.loads(raw):
-            record = CacheRecord.from_dict(item)
+            record = ScoreCacheRecord.from_dict(item)
             record.base_rule_score, record.abs_final_score = apply_recency(
                 record.event.aggregation_updated_at, record.score.stored_base_rule_score,
                 record.score.direction, record.score.stock_impact_score, self._config.recency_decay_lambda,
@@ -4967,8 +4967,8 @@ class CacheService:
 
     async def build_initial_version(self) -> None:
         """Bootstraps the first cache version. Called once from main.py's lifespan (§16),
-        before CacheConsumer's Task starts. Under self._build_lock: if
-        self._cache_store.get_current_version() (§10.4) is not None, return — a prior
+        before ScoreCacheConsumer's Task starts. Under self._build_lock: if
+        self._score_cache_store.get_current_version() (§10.4) is not None, return — a prior
         version survived in Redis; otherwise await self._build_full()."""
 
     async def _build_full(self) -> int:
@@ -4993,7 +4993,7 @@ class CacheService:
         6. return await self._write_new_version(sorted_records, old_version=None, started=started) (§14.5),
            where started = time.perf_counter() taken on entry.
         Called with self._build_lock already held. Catches nothing. At startup, main.py's lifespan (§16) logs CRITICAL and continues
-        with current_version unbuilt; from build_new_version(), CacheConsumer's catch (§14.2)
+        with current_version unbuilt; from build_new_version(), ScoreCacheConsumer's catch (§14.2)
         leaves the batch unACKed, and the next batch tries the full build again."""
 
     async def build_new_version(self, event_ids: list[UUID]) -> int:
@@ -5002,7 +5002,7 @@ class CacheService:
         event_ids is the daily refresh (§14.9): steps 3–4 are skipped (no DB read) and step 6
         merges nothing, so the build only recomputes recency for what's already cached and drops
         what has passed the retention window.
-        1. current_version = await self._cache_store.get_current_version() (§10.4).
+        1. current_version = await self._score_cache_store.get_current_version() (§10.4).
            None — only if build_initial_version() failed at startup (§16): await
            self._build_full() and return. The full fetch already includes this batch's
            scores (they're written before stream:event_scored is published, §13.1), so the
@@ -5020,42 +5020,42 @@ class CacheService:
         7. sorted_records = sorted(merged.values(), key=ranking_key, reverse=True) (§14.3).
         8. return await self._write_new_version(sorted_records, current_version, started) (§14.5),
            where started = time.perf_counter() taken once the lock is held.
-        Builds never overlap (§14.5's serial-writer requirement): CacheConsumer calls this
+        Builds never overlap (§14.5's serial-writer requirement): ScoreCacheConsumer calls this
         serially, and the lock covers the refresh endpoint, a second caller (§14.9). Raises
-        on failure; the caller decides what that means (CacheConsumer: don't ACK the batch;
+        on failure; the caller decides what that means (ScoreCacheConsumer: don't ACK the batch;
         the endpoint: 503)."""
 
     async def orphan_cleanup_loop(self) -> None:
-        """Background cache cleanup (§14.6), launched by CacheConsumer.start() in
+        """Background cache cleanup (§14.6), launched by ScoreCacheConsumer.start() in
         its asyncio.TaskGroup (§14.2). Catches its own per-sweep exceptions."""
 ```
 
-`CacheService` is itself a module-level singleton + getter (§5.1), same shape as `EntityAnalysisService` (§11.1):
+`ScoreCacheService` is itself a module-level singleton + getter (§5.1), same shape as `EntityAnalysisService` (§11.1):
 
 ```python
-_cache_service: Optional[CacheService] = None
+_score_cache_service: Optional[ScoreCacheService] = None
 
-def get_cache_service() -> CacheService:
-    if _cache_service is None:
+def get_score_cache_service() -> ScoreCacheService:
+    if _score_cache_service is None:
         raise ServiceUnavailableError("cache service is not initialized")
-    return _cache_service
+    return _score_cache_service
 
-def create_cache_service(config: CacheConfig) -> CacheService:
-    global _cache_service
-    _cache_service = CacheService(config)
-    return _cache_service
+def create_score_cache_service(config: ScoreCacheConfig) -> ScoreCacheService:
+    global _score_cache_service
+    _score_cache_service = ScoreCacheService(config)
+    return _score_cache_service
 ```
 
-`create_cache_service()` is called from `main.py` (§16) with `config.cache`.
+`create_score_cache_service()` is called from `main.py` (§16) with `config.score_cache`.
 
-### 14.2 `app/cache/cache_consumer.py` — `CacheConsumer`
+### 14.2 `app/score_cache/score_cache_consumer.py` — `ScoreCacheConsumer`
 
-Owns `stream:event_scored` consumption (batching loop with inline reclaim, dead-letter routing, batch ACK), calling `CacheService.build_new_version()` (§14.1). Split rationale: §14.1.
+Owns `stream:event_scored` consumption (batching loop with inline reclaim, dead-letter routing, batch ACK), calling `ScoreCacheService.build_new_version()` (§14.1). Split rationale: §14.1.
 
 ```python
-class CacheConsumer:
-    def __init__(self, config: CacheConfig):
-        self._service = get_cache_service()                # §14.1
+class ScoreCacheConsumer:
+    def __init__(self, config: ScoreCacheConfig):
+        self._service = get_score_cache_service()                # §14.1
         self._redis_stream = get_redis_stream_client()    # §6.1 — consumes, reclaims, ACKs
         self._config = config
 
@@ -5076,13 +5076,13 @@ class CacheConsumer:
         below."""
 ```
 
-Processes messages **serially**, with no semaphore or worker pool (system-design.md §6.1): the versioned replacement (§14.5) assumes one writer at a time, which `CacheService`'s build lock (§14.9) also enforces against the daily refresh.
+Processes messages **serially**, with no semaphore or worker pool (system-design.md §6.1): the versioned replacement (§14.5) assumes one writer at a time, which `ScoreCacheService`'s build lock (§14.9) also enforces against the daily refresh.
 
-> **Reclaim runs inside `_consumer_loop()`, not as a second coroutine (§6.1's pattern does not apply as-is).** The other layers' `_reclaim_loop()` is safe concurrently because of their per-key in-memory guards. Cache needs no guard for dedup (`_incremental_merge()` is idempotent, §14.4). Builds are serialised by `CacheService`'s lock (§14.9) whoever starts them, but a separate reclaim coroutine would trigger builds of its own; keeping reclaim inline means one build per iteration covers both, with the coalescing (below) in one place. The single loop does both roles sequentially each iteration.
+> **Reclaim runs inside `_consumer_loop()`, not as a second coroutine (§6.1's pattern does not apply as-is).** The other layers' `_reclaim_loop()` is safe concurrently because of their per-key in-memory guards. Cache needs no guard for dedup (`_incremental_merge()` is idempotent, §14.4). Builds are serialised by `ScoreCacheService`'s lock (§14.9) whoever starts them, but a separate reclaim coroutine would trigger builds of its own; keeping reclaim inline means one build per iteration covers both, with the coalescing (below) in one place. The single loop does both roles sequentially each iteration.
 
-#### Flowchart (system-design.md §6.2, with method-level detail) — `CacheConsumer._consumer_loop()`
+#### Flowchart (system-design.md §6.2, with method-level detail) — `ScoreCacheConsumer._consumer_loop()`
 
-Node `BUILD` is the single call into `CacheService.build_new_version(event_ids)` (§14.1); its steps are §14.3–§14.5. `build_initial_version()` runs once at startup, never from this loop (§16).
+Node `BUILD` is the single call into `ScoreCacheService.build_new_version(event_ids)` (§14.1); its steps are §14.3–§14.5. `build_initial_version()` runs once at startup, never from this loop (§16).
 
 ```mermaid
 flowchart TD
@@ -5109,7 +5109,7 @@ Combining reclaimed ids into the same batch as the current `read_from()` gives a
 
 ### 14.3 Recency Computation (design rationale: system-design.md §6.3)
 
-#### Module: `app/cache/recency.py` — `apply_recency()`, `ranking_key()`
+#### Module: `app/score_cache/recency_helper.py` — `apply_recency()`, `ranking_key()`
 
 The one place the recency formula and the ranking order live, used by the cache build (`_refresh_cached_records()`, `_build_candidate_records()`, §14.1/below, and the `sorted()` steps). Recency is applied only when a version is built — on new scores or the daily refresh (§14.9) — never per request (system-design.md §6.3).
 
@@ -5128,18 +5128,18 @@ def apply_recency(aggregation_updated_at: datetime, stored_base_rule_score: floa
 
 > This runs for **every** Event in the cache on **every** build, since recency decays for all of them. The inputs must always be the fixed, never-recency-adjusted values (`_refresh_cached_records()` reads them from the three internal fields `_to_cache_record()` wrote, §14.5; `_build_candidate_records()` reads them off a fresh `EventScore`/`Event`). Feeding back a previous call's output would compound the decay.
 
-#### Function: `ranking_key(record: CacheRecord) -> tuple`
+#### Function: `ranking_key(record: ScoreCacheRecord) -> tuple`
 
 The Morning Brief order (system-design.md §6.6): `abs_final_score`, then `|base_rule_score|`, then `last_seen_at`, then `first_seen_at` — all descending, used as `sorted(..., key=ranking_key, reverse=True)` by both the cache build and the route.
 
 ```python
-def ranking_key(record: CacheRecord) -> tuple:
+def ranking_key(record: ScoreCacheRecord) -> tuple:
     return (record.abs_final_score, abs(record.base_rule_score), record.last_seen_at, record.first_seen_at)
 ```
 
 #### Function: `_build_candidate_records(scores: list[EventScore], events: dict[UUID, Event], decay_lambda: float) -> dict[UUID, Candidate]`
 
-Converts this cycle's scores (the full table from `build_initial_version()`, otherwise the batch) into `CacheRecord`s with recency applied, returning `{event_id: Candidate}`. `Candidate.stored_abs_final_score` is carried because `_incremental_merge()` (§14.4) must threshold on the stored value, not the recency-adjusted `Candidate.record.abs_final_score`:
+Converts this cycle's scores (the full table from `build_initial_version()`, otherwise the batch) into `ScoreCacheRecord`s with recency applied, returning `{event_id: Candidate}`. `Candidate.stored_abs_final_score` is carried because `_incremental_merge()` (§14.4) must threshold on the stored value, not the recency-adjusted `Candidate.record.abs_final_score`:
 
 ```python
 def _build_candidate_records(scores: list[EventScore], events: dict[UUID, Event], decay_lambda: float) -> dict[UUID, Candidate]:
@@ -5163,7 +5163,7 @@ Uses the **stored** `abs_final_score` from `event_scores` (pre-recency) for incl
 | Updated Event, stored `abs_final_score < NOISE_FILTER_THRESHOLD`, not in cache | Ignore |
 
 ```python
-def _incremental_merge(current: dict[UUID, CacheRecord], candidates: dict[UUID, Candidate], threshold: float) -> dict[UUID, CacheRecord]:
+def _incremental_merge(current: dict[UUID, ScoreCacheRecord], candidates: dict[UUID, Candidate], threshold: float) -> dict[UUID, ScoreCacheRecord]:
     merged = dict(current)
     for event_id, candidate in candidates.items():
         if candidate.stored_abs_final_score >= threshold:
@@ -5177,25 +5177,25 @@ def _incremental_merge(current: dict[UUID, CacheRecord], candidates: dict[UUID, 
 
 **The DB fetch (§14.1) only needs the batch.** "Every id in `current`" is every Event of the last `CACHE_RETENTION_DAYS`, thousands of them. `_to_cache_record()` (§14.5) stores the three inputs `apply_recency()` needs, so `_refresh_cached_records()` never touches the DB and the fetch is bounded by batch size.
 
-#### Function: `_drop_expired(records: dict[UUID, CacheRecord], cutoff: datetime) -> dict[UUID, CacheRecord]`
+#### Function: `_drop_expired(records: dict[UUID, ScoreCacheRecord], cutoff: datetime) -> dict[UUID, ScoreCacheRecord]`
 
 The retention window (system-design.md §6.4), applied after `_incremental_merge()` on every build — the full build, a score-triggered build and the daily refresh (§14.9) — to cached Events and this batch's alike. `cutoff = datetime.now(timezone.utc) - timedelta(days=self._config.retention_days)`, computed once per build. Reads only the cached `aggregation_updated_at`, so no DB read:
 
 ```python
-def _drop_expired(records: dict[UUID, CacheRecord], cutoff: datetime) -> dict[UUID, CacheRecord]:
+def _drop_expired(records: dict[UUID, ScoreCacheRecord], cutoff: datetime) -> dict[UUID, ScoreCacheRecord]:
     return {event_id: record for event_id, record in records.items() if record.event.aggregation_updated_at >= cutoff}
 ```
 
 ### 14.5 Versioned Cache Replacement (system-design.md §6.5)
 
 ```python
-async def _write_new_version(self, sorted_records: list[CacheRecord], old_version: Optional[int], started: float) -> int:
-    new_version = await self._cache_store.incr_version_counter()
-    await self._cache_store.write_cache_version(
+async def _write_new_version(self, sorted_records: list[ScoreCacheRecord], old_version: Optional[int], started: float) -> int:
+    new_version = await self._score_cache_store.incr_version_counter()
+    await self._score_cache_store.write_cache_version(
         new_version, json.dumps([r.to_dict() for r in sorted_records], ensure_ascii=False),
         datetime.now(timezone.utc), old_version,
     )
-    get_cache_reader().prime(new_version, sorted_records)   # §14.8 — the API serves these without parsing
+    get_score_cache_reader().prime(new_version, sorted_records)   # §14.8 — the API serves these without parsing
     logger.info("cache_build_completed", cache_version=new_version, records=len(sorted_records),
                 latency_ms=(time.perf_counter() - started) * 1000)   # build duration, for Cache tuning
     return new_version
@@ -5204,21 +5204,21 @@ async def _write_new_version(self, sorted_records: list[CacheRecord], old_versio
     # "pointer switched", and v{old} is never visible as deleted before the pointer has already moved off it.
 ```
 
-`sorted_records` are typed `CacheRecord`s (§14.1); `.to_dict()` produces the JSON `write_cache_version()` stores. `ensure_ascii=False` stores Chinese text as UTF-8 (about 3 bytes a character) instead of `\uXXXX` escapes (6 bytes) — roughly 40% smaller, so faster to write, read and parse; the Redis client already handles UTF-8 strings. `prime()` runs only after the write succeeded, so the reader is never handed a version that isn't in Redis. `old_version` is the `current_version` already read by `build_new_version()`; it can't have changed, since the build lock (§14.9) rules out a concurrent writer.
+`sorted_records` are typed `ScoreCacheRecord`s (§14.1); `.to_dict()` produces the JSON `write_cache_version()` stores. `ensure_ascii=False` stores Chinese text as UTF-8 (about 3 bytes a character) instead of `\uXXXX` escapes (6 bytes) — roughly 40% smaller, so faster to write, read and parse; the Redis client already handles UTF-8 strings. `prime()` runs only after the write succeeded, so the reader is never handed a version that isn't in Redis. `old_version` is the `current_version` already read by `build_new_version()`; it can't have changed, since the build lock (§14.9) rules out a concurrent writer.
 
-#### Function: `_to_cache_record(event: Event, score: EventScore, final_base_rule_score: float, final_abs_final_score: float) -> CacheRecord`
+#### Function: `_to_cache_record(event: Event, score: EventScore, final_base_rule_score: float, final_abs_final_score: float) -> ScoreCacheRecord`
 
-Builds one `CacheRecord` (§14.1) from a fresh `Event`/`EventScore` pair. `abs_final_score`/`base_rule_score` take the `final_*` arguments; the stored pre-recency values go into `CacheScoreDetail.stored_base_rule_score`. `event.brief_summary` unwraps into `summary_short`/`summary_full`/`key_numbers` (`None`/empty if absent, §3.3):
+Builds one `ScoreCacheRecord` (§14.1) from a fresh `Event`/`EventScore` pair. `abs_final_score`/`base_rule_score` take the `final_*` arguments; the stored pre-recency values go into `ScoreCacheScoreDetail.stored_base_rule_score`. `event.brief_summary` unwraps into `summary_short`/`summary_full`/`key_numbers` (`None`/empty if absent, §3.3):
 
 ```python
-def _to_cache_record(event: Event, score: EventScore, final_base_rule_score: float, final_abs_final_score: float) -> CacheRecord:
+def _to_cache_record(event: Event, score: EventScore, final_base_rule_score: float, final_abs_final_score: float) -> ScoreCacheRecord:
     brief = event.brief_summary.output if event.brief_summary else None
-    return CacheRecord(
+    return ScoreCacheRecord(
         event_id=event.event_id, exchange=event.exchange, stock_code=event.stock_code,
         event_type_primary=event.event_type_primary,
         abs_final_score=final_abs_final_score, base_rule_score=final_base_rule_score,
         first_seen_at=event.first_seen_at, last_seen_at=event.last_seen_at,
-        event=CacheEventDetail(
+        event=ScoreCacheEventDetail(
             event_type_secondary=event.event_type_secondary or [], source_count=event.source_count,
             source_list=event.source_list or [],
             summary_short=brief.summary_short if brief else None,
@@ -5226,10 +5226,10 @@ def _to_cache_record(event: Event, score: EventScore, final_base_rule_score: flo
             key_numbers=brief.key_numbers if brief else [],
             aggregation_updated_at=event.aggregation_updated_at,
         ),
-        score=CacheScoreDetail(
+        score=ScoreCacheScoreDetail(
             stock_impact_score=score.stock_impact_score, llm_fallback=score.llm_fallback,
             rule_score_detail=score.rule_score_detail.output,
-            llm_score_detail=CacheLLMScoreDetail(
+            llm_score_detail=ScoreCacheLLMScoreDetail(
                 adjustment_reason=score.llm_score_detail.output.adjustment_reason,
                 score_version=score.llm_score_detail.version, scored_at=score.scored_at,
             ),
@@ -5238,42 +5238,42 @@ def _to_cache_record(event: Event, score: EventScore, final_base_rule_score: flo
     )
 ```
 
-> **The three internal-only fields need no explicit filtering.** `CacheEventDetail.aggregation_updated_at`/`CacheScoreDetail.stored_base_rule_score`/`CacheScoreDetail.direction` exist so `_refresh_cached_records()` (§14.1) can recompute recency without a DB read (§14.4). `ScoredEventRecord`/`EventDetail`/`ScoreDetail` (§3.5) don't declare them, and Pydantic's default `extra="ignore"` drops them when `get_morning_brief()` (§15.3) builds the response.
+> **The three internal-only fields need no explicit filtering.** `ScoreCacheEventDetail.aggregation_updated_at`/`ScoreCacheScoreDetail.stored_base_rule_score`/`ScoreCacheScoreDetail.direction` exist so `_refresh_cached_records()` (§14.1) can recompute recency without a DB read (§14.4). `ScoredEventRecord`/`EventDetail`/`ScoreDetail` (§3.5) don't declare them, and Pydantic's default `extra="ignore"` drops them when `get_morning_brief()` (§15.3) builds the response.
 
 ### 14.6 Orphaned Cache Cleanup (system-design.md §12.1)
 
-#### Method: `CacheService.orphan_cleanup_loop() -> None`
+#### Method: `ScoreCacheService.orphan_cleanup_loop() -> None`
 
 ```
 Purpose : while True: await asyncio.sleep(CACHE_ORPHAN_CLEANUP_INTERVAL_S);
-          try: current_version = cache_store.get_current_version() (skip the sweep if None);
-          cache_store.scan_orphaned_versions(current_version) — only versions older than
+          try: current_version = score_cache_store.get_current_version() (skip the sweep if None);
+          score_cache_store.scan_orphaned_versions(current_version) — only versions older than
           that, never the counter (§10.4) — and delete every key returned.
           Covers a crash before write_cache_version()'s atomic pipeline runs, or an old
           version left behind if an earlier delete failed under a partial Redis outage.
           except Exception: log warning orphan_cleanup_sweep_failed with exc_info, do not
           re-raise — retried next tick (best-effort; `except Exception` per §6.1). This loop
-          must not crash CacheConsumer's Task: a restart that leaked a second
+          must not crash ScoreCacheConsumer's Task: a restart that leaked a second
           _consumer_loop() would double every build (§14.2).
 ```
 
-### 14.8 `app/cache/cache_reader.py` — `CacheReader`
+### 14.8 `app/score_cache/score_cache_reader.py` — `ScoreCacheReader`
 
-The Morning Brief API's (§15.3) parsed view of the current cache version. Parsing a version — `json.loads` plus `CacheRecord.from_dict()` for every record — would be nearly the whole cost of a request (hundreds of milliseconds at a few thousand Events, CPU work on the event loop every layer shares, §16); the request itself only selects from the parsed list. A version never changes once written, so it's parsed at most once and reused until the pointer moves.
+The Morning Brief API's (§15.3) parsed view of the current cache version. Parsing a version — `json.loads` plus `ScoreCacheRecord.from_dict()` for every record — would be nearly the whole cost of a request (hundreds of milliseconds at a few thousand Events, CPU work on the event loop every layer shares, §16); the request itself only selects from the parsed list. A version never changes once written, so it's parsed at most once and reused until the pointer moves.
 
 ```python
-class CacheReader:
+class ScoreCacheReader:
     def __init__(self):
-        self._cache_store = get_cache_store()   # §10.4
+        self._score_cache_store = get_score_cache_store()   # §10.4
         self._version: Optional[int] = None
-        self._records: list[CacheRecord] = []
+        self._records: list[ScoreCacheRecord] = []
 
-    def prime(self, version: int, records: list[CacheRecord]) -> None:
-        """Called by CacheService._write_new_version() (§14.5) right after a successful write:
+    def prime(self, version: int, records: list[ScoreCacheRecord]) -> None:
+        """Called by ScoreCacheService._write_new_version() (§14.5) right after a successful write:
         the build already holds the typed records, so in the normal case no request ever parses."""
         self._version, self._records = version, records
 
-    async def get_records(self, version: int) -> Optional[list[CacheRecord]]:
+    async def get_records(self, version: int) -> Optional[list[ScoreCacheRecord]]:
         """The records of `version`: from memory if it's the one held, else read from Redis and
         parsed once — after a restart, or a build that failed between write and prime. None if
         the version no longer exists in Redis (a build replaced it; the caller re-reads the
@@ -5281,32 +5281,32 @@ class CacheReader:
         request until the next version."""
         if version == self._version:
             return self._records
-        raw = await self._cache_store.read_cache_version(version)
+        raw = await self._score_cache_store.read_cache_version(version)
         if raw is None:
             return None
-        records = [CacheRecord.from_dict(item) for item in json.loads(raw)]
+        records = [ScoreCacheRecord.from_dict(item) for item in json.loads(raw)]
         if self._version is None or version > self._version:   # never replace a newer held version with an older one
             self._version, self._records = version, records
         return records
 ```
 
-Module-level singleton + getter (§5.1): `create_cache_reader()` (after `create_cache_store()`, §16) and `get_cache_reader()`, used by `CacheService` and the route. No lock: two requests arriving together for a version not yet held may both parse it — rare (only after a restart), and harmless. In-process state, so each replica holds its own (system-design.md §13.2 — SAPI runs one).
+Module-level singleton + getter (§5.1): `create_score_cache_reader()` (after `create_score_cache_store()`, §16) and `get_score_cache_reader()`, used by `ScoreCacheService` and the route. No lock: two requests arriving together for a version not yet held may both parse it — rare (only after a restart), and harmless. In-process state, so each replica holds its own (system-design.md §13.2 — SAPI runs one).
 
 ### 14.9 Daily Refresh (system-design.md §6.9)
 
-`POST /v1/admin/morning-brief-refresh` (§15.7) calls `CacheService.build_new_version([])` directly and returns the version it wrote. An empty batch reads nothing from the DB: it recomputes recency for every cached Event from its stored inputs, drops Events past the retention window (§14.4), re-sorts, and writes a new version — the only way recency moves forward on a day with no new scores. Admin's scheduler decides when (`admin-tad.md` §3.6); SAPI has no schedule or setting of its own.
+`POST /v1/admin/morning-brief-refresh` (§15.7) calls `ScoreCacheService.build_new_version([])` directly and returns the version it wrote. An empty batch reads nothing from the DB: it recomputes recency for every cached Event from its stored inputs, drops Events past the retention window (§14.4), re-sorts, and writes a new version — the only way recency moves forward on a day with no new scores. Admin's scheduler decides when (`admin-tad.md` §3.6); SAPI has no schedule or setting of its own.
 
-The endpoint is a second caller of `build_new_version()` alongside `CacheConsumer`'s loop (§14.2), so `CacheService._build_lock` (§14.1) — an `asyncio.Lock` around every build, including `build_initial_version()` — is what keeps builds from overlapping now; the loop's own serial processing no longer covers it alone. A refresh arriving during a score-triggered build waits for it. If no version exists yet, `build_new_version()`'s step 1 falls back to the full build, so the refresh also recovers a failed startup build. In-process only — SAPI runs as one replica (system-design.md §13.2).
+The endpoint is a second caller of `build_new_version()` alongside `ScoreCacheConsumer`'s loop (§14.2), so `ScoreCacheService._build_lock` (§14.1) — an `asyncio.Lock` around every build, including `build_initial_version()` — is what keeps builds from overlapping now; the loop's own serial processing no longer covers it alone. A refresh arriving during a score-triggered build waits for it. If no version exists yet, `build_new_version()`'s step 1 falls back to the full build, so the refresh also recovers a failed startup build. In-process only — SAPI runs as one replica (system-design.md §13.2).
 
 ### 14.7 Error Handling (system-design.md §6.8)
 
 | Scenario | Implementation |
 |---|---|
-| DB read failure | `EventScoreRepository.fetch_scores()` (§10.3) or `EventRepository.fetch_events()` (§10.2) raises inside `CacheService.build_new_version()`; caught by `CacheConsumer._consumer_loop()` (§14.2): log warning `cache_build_failed`, do not ACK, continue |
+| DB read failure | `EventScoreRepository.fetch_scores()` (§10.3) or `EventRepository.fetch_events()` (§10.2) raises inside `ScoreCacheService.build_new_version()`; caught by `ScoreCacheConsumer._consumer_loop()` (§14.2): log warning `cache_build_failed`, do not ACK, continue |
 | `RedisStateClient` unreachable | Any read or write inside `build_new_version()` raises; caught by `_consumer_loop()` (§14.2): log warning `cache_build_failed`, do not ACK, retried via the inline reclaim |
 | Atomic pipeline failure | `write_cache_version()`'s `MULTI/EXEC` (§10.4) raises with nothing written — no in-place retry; caught the same way, batch unACKed and retried via the inline reclaim |
-| Orphan cleanup failure | `CacheService.orphan_cleanup_loop()` (§14.6) logs warning; retry next interval — its own concern, unrelated to `build_new_version()`'s error handling above |
-| Initial cache build failure (startup) | `CacheService.build_initial_version()` raises; caught in `main.py`'s lifespan (§16), not here — logs CRITICAL, startup continues, `current_version` stays unbuilt. The first batch's `build_new_version()` (§14.1 step 1) sees no version and does the full build instead, so every Event inside the retention window is recovered once the DB is back; until then `GET /v1/morning-brief` returns `SAPI-5001` |
+| Orphan cleanup failure | `ScoreCacheService.orphan_cleanup_loop()` (§14.6) logs warning; retry next interval — its own concern, unrelated to `build_new_version()`'s error handling above |
+| Initial cache build failure (startup) | `ScoreCacheService.build_initial_version()` raises; caught in `main.py`'s lifespan (§16), not here — logs CRITICAL, startup continues, `current_version` stays unbuilt. The first batch's `build_new_version()` (§14.1 step 1) sees no version and does the full build instead, so every Event inside the retention window is recovered once the DB is back; until then `GET /v1/morning-brief` returns `SAPI-5001` |
 | `RedisStreamClient` unreachable | Per §6.1 |
 
 ---
@@ -5483,7 +5483,7 @@ status = healthy   (HTTP 200) otherwise
 
 #### Handler: `get_morning_brief(stocks: Annotated[str, Query(min_length=1)], k: Annotated[int | None, Query(ge=1, le=50)] = None) -> MorningBriefResponse`
 
-`stocks` is comma-separated, split by the handler; an omitted `k` means `CacheConfig.top_k_default` (TOP_K_DEFAULT). The handler reads infra through `get_cache_store()` (§10.4) and `get_cache_reader()` (§14.8), per §5.4.
+`stocks` is comma-separated, split by the handler; an omitted `k` means `ScoreCacheConfig.top_k_default` (TOP_K_DEFAULT). The handler reads infra through `get_score_cache_store()` (§10.4) and `get_score_cache_reader()` (§14.8), per §5.4.
 
 ```
 Purpose : Serve the current Morning Brief cache, filtered/ranked per stocks
@@ -5500,22 +5500,22 @@ _MAX_POINTER_READS = 3   # a build replacing the version mid-read twice in a row
 
 async def get_morning_brief(stocks: str, k: int | None = None) -> MorningBriefResponse:
     config = get_config().cache   # §4.1
-    cache_store = get_cache_store()
-    cache_reader = get_cache_reader()
+    score_cache_store = get_score_cache_store()
+    score_cache_reader = get_score_cache_reader()
     k = k if k is not None else config.top_k_default
 
     # The pointer and the version data are two reads; a build can commit between them,
     # deleting the version just read (system-design.md §6.5). A missing version can only mean
     # that, so re-read the pointer and try again rather than serving an empty brief.
     for _ in range(_MAX_POINTER_READS):
-        pointer = await cache_store.get_current_pointer()   # §10.4 — version + last_updated, one MGET
+        pointer = await score_cache_store.get_current_pointer()   # §10.4 — version + last_updated, one MGET
         if pointer is None:
             # No cache version has ever been built (system-design.md §7.4, api.md §3.3) —
             # SAPI-5001, HTTP 503. Distinct from a built cache that just has no
             # events matching this query, which is a plain 200 with an empty
             # events array (see §15.4 note below).
             raise MorningBriefCacheUnavailableError()
-        cached = await cache_reader.get_records(pointer.version)   # §14.8 — parsed at most once per version
+        cached = await score_cache_reader.get_records(pointer.version)   # §14.8 — parsed at most once per version
         if cached is not None:
             break
     else:
@@ -5597,7 +5597,7 @@ def get_layer_tasks() -> dict[Layer, asyncio.Task]:
 
 ```
 Purpose : The daily refresh (§14.9, api.md §3.5): version = await
-          get_cache_service().build_new_version([]) — waits its turn on the build lock, then
+          get_score_cache_service().build_new_version([]) — waits its turn on the build lock, then
           writes a new version with recency as of now. Synchronous, so Admin's job sees
           the real outcome.
 Returns : HTTP 200 MorningBriefRefreshResponse(status="success", cache_version=version)
@@ -5641,9 +5641,9 @@ from app.skills.event_scoring_skill import EventLLMScoringSkill
 from app.persistent.event_score_repository import create_event_score_repository
 from app.scoring.scoring_service import create_scoring_service
 from app.scoring.scoring_consumer import ScoringConsumer
-from app.persistent.cache_store import create_cache_store
-from app.cache.cache_service import create_cache_service
-from app.cache.cache_consumer import CacheConsumer
+from app.persistent.score_cache_store import create_score_cache_store
+from app.score_cache.score_cache_service import create_score_cache_service
+from app.score_cache.score_cache_consumer import ScoreCacheConsumer
 from app.layer_tasks import Layer, register_layer_tasks
 from app.api.main import create_app
 
@@ -5677,8 +5677,8 @@ async def lifespan(app: FastAPI):
         event_repository = create_event_repository()
         event_score_repository = create_event_score_repository()
         event_aggregation_store = create_event_aggregation_store()
-        cache_store = create_cache_store()
-        create_cache_reader()   # §14.8 — after cache_store, which it reads through
+        score_cache_store = create_score_cache_store()
+        create_score_cache_reader()   # §14.8 — after score_cache_store, which it reads through
 
         # Eager, BLOCKING HK Stock List load before any layer Task starts (system-design.md §9.2.1).
         # If it raises, startup continues with the empty fallback cache refresh_hk_stock_list()
@@ -5703,17 +5703,17 @@ async def lifespan(app: FastAPI):
         agg_consumer = AggregationConsumer(config.aggregation, config.redis, config.db)
         create_scoring_service(config.scoring)
         scoring_consumer = ScoringConsumer(scoring_worker_pool, config.scoring, config.redis)
-        cache_service = create_cache_service(config.cache)
+        score_cache_service = create_score_cache_service(config.score_cache)
 
-        # Eager, BLOCKING initial cache build before CacheConsumer's Task exists (both write through the
+        # Eager, BLOCKING initial cache build before ScoreCacheConsumer's Task exists (both write through the
         # serial-writer path, §14.5). This is its one catch site (§14.1): on failure, startup continues
         # with current_version unbuilt, and the first build_new_version() does the full build instead.
         try:
-            await cache_service.build_initial_version()
+            await score_cache_service.build_initial_version()
         except Exception:
             logger.critical("cache_startup_build_failed", exc_info=True)
 
-        cache_consumer = CacheConsumer(config.cache)
+        score_cache_consumer = ScoreCacheConsumer(config.score_cache)
 
         layer_tasks: dict[Layer, asyncio.Task] = {}   # registered below for GET /health (§15.6)
         shutting_down = False
@@ -5746,7 +5746,7 @@ async def lifespan(app: FastAPI):
         layer_tasks[Layer.ENTITY_ANALYSIS] = _make_monitored(Layer.ENTITY_ANALYSIS, cleaned_news_consumer.start)
         layer_tasks[Layer.AGGREGATION] = _make_monitored(Layer.AGGREGATION, agg_consumer.start)
         layer_tasks[Layer.SCORING] = _make_monitored(Layer.SCORING, scoring_consumer.start)
-        layer_tasks[Layer.CACHE] = _make_monitored(Layer.CACHE, cache_consumer.start)
+        layer_tasks[Layer.CACHE] = _make_monitored(Layer.CACHE, score_cache_consumer.start)
         register_layer_tasks(layer_tasks)
 
         async def _cancel_layer_tasks() -> None:

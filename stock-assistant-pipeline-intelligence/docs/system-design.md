@@ -610,7 +610,7 @@ Each item in the Morning Brief cache is a Scored Event: a handful of top-level f
 
 ### 6.7 Configuration Parameters
 
-Defined as `CacheConfig`: implementation.md §4.1.
+Defined as `ScoreCacheConfig`: implementation.md §4.1.
 
 ### 6.8 Error Handling
 
@@ -1007,7 +1007,7 @@ Not Redis-backed — held entirely in an in-process, in-memory cache instead, wi
 
 ### 11.4 Cache Layer — Morning Brief
 
-The versioned-replacement scheme (§6.5) needs a version counter, a pointer to the active version, one key per version's data, and a last-build timestamp for the API response. Exact key layout: implementation.md §10.4 (`CacheStore`).
+The versioned-replacement scheme (§6.5) needs a version counter, a pointer to the active version, one key per version's data, and a last-build timestamp for the API response. Exact key layout: implementation.md §10.4 (`ScoreCacheStore`).
 
 ---
 
