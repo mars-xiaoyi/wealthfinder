@@ -253,6 +253,9 @@ class ScoringProbe:
             return {}
         return {entry["message_id"]: entry["times_delivered"] for entry in entries}
 
+    async def destroy_group(self) -> None:
+        await self._stream.xgroup_destroy("stream:event_aggregated", "sapi-scoring")
+
     async def delivered(self) -> int:
         """How many messages the sapi-scoring group has read so far."""
         groups = await self._stream.xinfo_groups("stream:event_aggregated")
@@ -458,6 +461,62 @@ async def start_stream_redis_outage_recovers(start_scoring, probe, infra):
 
         assert layer_tasks.get_layer_tasks()["scoring"] is layer_task
         assert not layer_task.done()
+
+
+async def start_crash_restarted(start_scoring, probe):
+    """A consumer that crashes on a real Redis error is reported by GET /v1/health until it
+    restarts on its own, on the same consumer, and the restarted consumer scores messages."""
+    event_id = await probe.seed()
+
+    with structlog.testing.capture_logs() as logs:
+        async with start_scoring(LAYER_RESTART_DELAY_S="2") as client:
+            await _wait_for(probe.group_created, 5)
+            crashed_task = layer_tasks.get_layer_tasks()["scoring"]
+            consumer = crashed_task.get_coro().cr_frame.f_locals["self"]
+            await probe.destroy_group()
+
+            async def crashed() -> bool:
+                return any(log["event"] == "layer_task_crashed" for log in logs)
+
+            await _wait_for(crashed, 5)
+            while_crashed = await asyncio.wait_for(client.get("/v1/health"), 10)
+
+            await _wait_for(probe.group_created, 5)
+            restarted = await asyncio.wait_for(client.get("/v1/health"), 10)
+            restarted_task = layer_tasks.get_layer_tasks()["scoring"]
+            await probe.add(event_id)
+            await _wait_scored(probe, event_id, 1)
+
+            assert not restarted_task.done()
+            assert restarted_task.get_coro().cr_frame.f_locals["self"] is consumer
+
+    crash_logs = [log for log in logs if log["event"] == "layer_task_crashed"]
+    assert len(crash_logs) == 1
+    assert crash_logs[0]["log_level"] == "critical"
+    assert crash_logs[0]["layer"] == "scoring"
+    crash = crash_logs[0]["exc_info"]
+    assert isinstance(crash, ExceptionGroup)
+    assert [type(exc) for exc in crash.exceptions] == [redis.exceptions.ResponseError]
+    assert crashed_task.done()
+    assert not crashed_task.cancelled()
+    assert restarted_task is not crashed_task
+    assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
+    # HKEX is refused on purpose, so the HK Stock List is not ready.
+    other_layers = {"entity_analysis": "ok", "aggregation": "ok", "cache": "error"}
+    assert while_crashed.status_code == 503
+    assert while_crashed.json() == {
+        "status": "unhealthy",
+        "database": "ok",
+        "redis_stream": "ok",
+        "redis_state": "ok",
+        "hk_stock_list": "not_ready",
+        "layers": {"scoring": "error", **other_layers},
+    }
+    assert restarted.status_code == 503
+    assert restarted.json() == {
+        **while_crashed.json(),
+        "layers": {"scoring": "ok", **other_layers},
+    }
 
 
 async def _wait_scored(probe: ScoringProbe, event_id: uuid.UUID, count: int) -> asyncpg.Record:
