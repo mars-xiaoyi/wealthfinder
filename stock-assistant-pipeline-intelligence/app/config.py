@@ -101,6 +101,7 @@ class ScoreCacheConfig:
     recency_decay_lambda: float  # env: RECENCY_DECAY_LAMBDA (default 0.1)
     retention_days: int  # env: CACHE_RETENTION_DAYS (default 90)
     full_fetch_page_size: int  # env: CACHE_FULL_FETCH_PAGE_SIZE (default 1000)
+    top_k_default: int  # env: TOP_K_DEFAULT (default 20)
 
 
 @dataclass
@@ -212,6 +213,7 @@ def load_config() -> AppConfig:
             recency_decay_lambda=float(os.environ.get("RECENCY_DECAY_LAMBDA", "0.1")),
             retention_days=int(os.environ.get("CACHE_RETENTION_DAYS", "90")),
             full_fetch_page_size=int(os.environ.get("CACHE_FULL_FETCH_PAGE_SIZE", "1000")),
+            top_k_default=int(os.environ.get("TOP_K_DEFAULT", "20")),
         ),
     )
     return _config

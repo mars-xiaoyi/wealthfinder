@@ -3,6 +3,7 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from app.config import ScoreCacheConfig
@@ -47,6 +48,26 @@ class ScoreCacheEventDetail:
             "aggregation_updated_at": self.aggregation_updated_at.isoformat(),
         }
 
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "ScoreCacheEventDetail":
+        """Return the detail from values in the form to_dict() returns."""
+        return cls(
+            event_type_secondary=[EventTypeEnum(value) for value in values["event_type_secondary"]],
+            source_count=values["source_count"],
+            source_list=[
+                EntitySource(
+                    source_name=source["source_name"],
+                    url=source["url"],
+                    published_at=datetime.fromisoformat(source["published_at"]),
+                )
+                for source in values["source_list"]
+            ],
+            summary_short=values["summary_short"],
+            summary_full=values["summary_full"],
+            key_numbers=values["key_numbers"],
+            aggregation_updated_at=datetime.fromisoformat(values["aggregation_updated_at"]),
+        )
+
 
 @dataclass
 class ScoreCacheLLMScoreDetail:
@@ -61,6 +82,15 @@ class ScoreCacheLLMScoreDetail:
             "score_version": self.score_version,
             "scored_at": self.scored_at.isoformat(),
         }
+
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "ScoreCacheLLMScoreDetail":
+        """Return the detail from values in the form to_dict() returns."""
+        return cls(
+            adjustment_reason=values["adjustment_reason"],
+            score_version=values["score_version"],
+            scored_at=datetime.fromisoformat(values["scored_at"]),
+        )
 
 
 @dataclass
@@ -82,6 +112,18 @@ class ScoreCacheScoreDetail:
             "stored_base_rule_score": self.stored_base_rule_score,
             "direction": self.direction,
         }
+
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "ScoreCacheScoreDetail":
+        """Return the detail from values in the form to_dict() returns."""
+        return cls(
+            stock_impact_score=values["stock_impact_score"],
+            llm_fallback=values["llm_fallback"],
+            rule_score_detail=RuleScore(**values["rule_score_detail"]),
+            llm_score_detail=ScoreCacheLLMScoreDetail.from_dict(values["llm_score_detail"]),
+            stored_base_rule_score=values["stored_base_rule_score"],
+            direction=values["direction"],
+        )
 
 
 @dataclass
@@ -114,6 +156,22 @@ class ScoreCacheRecord:
             "event": self.event.to_dict(),
             "score": self.score.to_dict(),
         }
+
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "ScoreCacheRecord":
+        """Return the record from values in the form to_dict() returns."""
+        return cls(
+            event_id=UUID(values["event_id"]),
+            exchange=values["exchange"],
+            stock_code=values["stock_code"],
+            event_type_primary=EventTypeEnum(values["event_type_primary"]),
+            abs_final_score=values["abs_final_score"],
+            base_rule_score=values["base_rule_score"],
+            first_seen_at=datetime.fromisoformat(values["first_seen_at"]),
+            last_seen_at=datetime.fromisoformat(values["last_seen_at"]),
+            event=ScoreCacheEventDetail.from_dict(values["event"]),
+            score=ScoreCacheScoreDetail.from_dict(values["score"]),
+        )
 
 
 @dataclass

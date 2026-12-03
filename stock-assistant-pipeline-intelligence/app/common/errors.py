@@ -81,3 +81,13 @@ class ParseError(SAPIError):
     error_type = ErrorType.PARSE
     error_code = error_codes.PARSE_ERROR
     message = "Content could not be parsed"
+
+
+class MorningBriefCacheUnavailableError(SAPIError):
+    """Raised when no Morning Brief cache version has been built yet. Logged at WARNING: the
+    next successful build clears it without any code or config change."""
+
+    error_type = ErrorType.STORAGE
+    error_code = error_codes.CACHE_UNAVAILABLE
+    message = "Morning brief cache unavailable"
+    log_level = logging.WARNING

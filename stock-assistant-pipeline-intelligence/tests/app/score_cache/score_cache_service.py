@@ -18,10 +18,20 @@ from app.persistent.event_repository import EventRepository
 from app.persistent.event_score_repository import EventScoreRepository
 from app.persistent.score_cache_store import ScoreCacheStore
 from app.score_cache import score_cache_service as score_cache_service_module
-from app.score_cache.score_cache_service import ScoreCacheService
+from app.score_cache.score_cache_service import (
+    ScoreCacheEventDetail,
+    ScoreCacheLLMScoreDetail,
+    ScoreCacheRecord,
+    ScoreCacheScoreDetail,
+    ScoreCacheService,
+)
 
 CONFIG = ScoreCacheConfig(
-    noise_filter_threshold=3.0, recency_decay_lambda=0.1, retention_days=90, full_fetch_page_size=2
+    noise_filter_threshold=3.0,
+    recency_decay_lambda=0.1,
+    retention_days=90,
+    full_fetch_page_size=2,
+    top_k_default=20,
 )
 E1 = UUID("00000000-0000-0000-0000-0000000000e1")
 E2 = UUID("00000000-0000-0000-0000-0000000000e2")
@@ -305,6 +315,46 @@ async def build_initial_version_existing_version(
     event_repository.fetch_events.assert_not_awaited()
     cache_store.incr_version_counter.assert_not_awaited()
     cache_store.write_cache_version.assert_not_awaited()
+
+
+def score_cache_record_from_dict_round_trip():
+    """A record read back from its stored JSON equals the record written."""
+    record = ScoreCacheRecord(
+        event_id=E1,
+        exchange="HKEX",
+        stock_code="00700",
+        event_type_primary=EventTypeEnum.EARNINGS,
+        abs_final_score=6.2,
+        base_rule_score=-5.1,
+        first_seen_at=FIRST_SEEN_AT,
+        last_seen_at=LAST_SEEN_AT,
+        event=ScoreCacheEventDetail(
+            event_type_secondary=[EventTypeEnum.DIVIDEND, EventTypeEnum.BUYBACK],
+            source_count=2,
+            source_list=[
+                EntitySource("HKEX", "https://example.com/1", FIRST_SEEN_AT),
+                EntitySource("MINGPAO", "https://example.com/2", LAST_SEEN_AT),
+            ],
+            summary_short="騰訊業績超預期",
+            summary_full="騰訊季度收入按年增長，盈利勝預期。",  # noqa: RUF001
+            key_numbers=["收入增長 12%"],
+            aggregation_updated_at=AGGREGATION_UPDATED_AT,
+        ),
+        score=ScoreCacheScoreDetail(
+            stock_impact_score=-3.5,
+            llm_fallback=True,
+            rule_score_detail=RULE_SCORE,
+            llm_score_detail=ScoreCacheLLMScoreDetail(
+                adjustment_reason="業績勝預期", score_version="v1.2.0", scored_at=SCORED_AT
+            ),
+            stored_base_rule_score=7.3,
+            direction=-1,
+        ),
+    )
+
+    stored = json.loads(json.dumps(record.to_dict(), ensure_ascii=False))
+
+    assert ScoreCacheRecord.from_dict(stored) == record
 
 
 def create_score_cache_service_success():
