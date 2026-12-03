@@ -80,6 +80,8 @@ _INSERT_EVENT_ENTITY_MAP_SQL = """
 
 _SELECT_EVENT_SQL = "SELECT * FROM events WHERE event_id = $1"
 
+_SELECT_EVENTS_SQL = "SELECT * FROM events WHERE event_id = ANY($1)"
+
 _SELECT_AGGREGATION_UPDATED_AT_SQL = "SELECT aggregation_updated_at FROM events WHERE event_id = $1"
 
 _SELECT_UNPUBLISHED_EVENTS_SQL = """
@@ -216,6 +218,11 @@ class EventRepository:
         """Return the stored Event with this id, or None if there is none."""
         row = await self._db.fetch_one(_SELECT_EVENT_SQL, event_id)
         return _row_to_event(row) if row is not None else None
+
+    async def fetch_events(self, event_ids: list[UUID]) -> list[Event]:
+        """Return the stored Events among event_ids."""
+        rows = await self._db.fetch_all(_SELECT_EVENTS_SQL, event_ids)
+        return [_row_to_event(row) for row in rows]
 
     async def fetch_aggregation_updated_at(self, event_id: UUID) -> datetime | None:
         """

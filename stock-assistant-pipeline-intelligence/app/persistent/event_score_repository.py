@@ -41,6 +41,13 @@ _SELECT_SCORED_AGGREGATION_UPDATED_AT_SQL = (
     "SELECT scored_aggregation_updated_at FROM event_scores WHERE event_id = $1"
 )
 
+# Keyset pagination on event_id: every page costs the same, however deep into the table.
+_SELECT_EVENT_SCORES_PAGE_SQL = """
+    SELECT * FROM event_scores
+    WHERE scored_aggregation_updated_at >= $1 AND event_id > $2
+    ORDER BY event_id LIMIT $3
+"""
+
 
 def _row_to_event_score(row: asyncpg.Record) -> EventScore:
     rule_score_detail = json.loads(row["rule_score_detail"])
@@ -116,6 +123,24 @@ class EventScoreRepository:
         """
         row = await self._db.fetch_one(_SELECT_SCORED_AGGREGATION_UPDATED_AT_SQL, event_id)
         return row["scored_aggregation_updated_at"] if row is not None else None
+
+    async def fetch_scores(
+        self, page_size: int, aggregation_updated_since: datetime
+    ) -> list[EventScore]:
+        """
+        Return every stored score computed for an Event version aggregated at or after
+        aggregation_updated_since, read page_size rows at a time.
+        """
+        scores: list[EventScore] = []
+        last_event_id = UUID(int=0)  # below every real event_id
+        while True:
+            page = await self._db.fetch_all(
+                _SELECT_EVENT_SCORES_PAGE_SQL, aggregation_updated_since, last_event_id, page_size
+            )
+            scores.extend(_row_to_event_score(row) for row in page)
+            if len(page) < page_size:
+                return scores
+            last_event_id = page[-1]["event_id"]
 
 
 _event_score_repository: EventScoreRepository | None = None

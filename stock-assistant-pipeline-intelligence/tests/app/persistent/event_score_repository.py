@@ -1,5 +1,6 @@
 import json
 from datetime import UTC, datetime
+from unittest import mock
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -20,6 +21,7 @@ AGGREGATION_UPDATED_AT = datetime(2026, 9, 8, 3, 0, 5, tzinfo=UTC)
 SCORED_AT = datetime(2026, 9, 8, 3, 0, 7, tzinfo=UTC)
 WRITTEN_AT = datetime(2026, 9, 8, 3, 0, 8, tzinfo=UTC)
 CREATED_AT = datetime(2026, 9, 8, 1, 5, tzinfo=UTC)
+SINCE = datetime(2026, 6, 10, 3, 0, tzinfo=UTC)
 RULE_SCORE_DETAIL = VersionedMetadata(
     version="v1.0.0",
     output=RuleScore(
@@ -168,6 +170,62 @@ async def fetch_scored_aggregation_updated_at_not_scored(db):
     db.fetch_one.return_value = None
 
     assert await EventScoreRepository(db).fetch_scored_aggregation_updated_at(EVENT_ID) is None
+
+
+def _stored_score(event_id: UUID) -> EventScore:
+    """The score _row() reads back as, for the given Event."""
+    return EventScore(
+        score_id=STORED_SCORE_ID,
+        event_id=event_id,
+        abs_final_score=2.6447,
+        base_rule_score=6.41,
+        stock_impact_score=-2.5,
+        direction=-1,
+        llm_fallback=False,
+        rule_score_detail=RULE_SCORE_DETAIL,
+        llm_score_detail=LLM_SCORE_DETAIL,
+        scored_at=SCORED_AT,
+        scored_aggregation_updated_at=AGGREGATION_UPDATED_AT,
+        updated_at=WRITTEN_AT,
+        created_at=CREATED_AT,
+    )
+
+
+def _rows(*event_ids: UUID) -> list[dict]:
+    return [{**_row(), "event_id": event_id} for event_id in event_ids]
+
+
+async def fetch_scores_success(db):
+    """A short last page ends the read; each page starts after the last id of the one
+    before."""
+    db.fetch_all.side_effect = [_rows(UUID(int=1), UUID(int=2)), _rows(UUID(int=3))]
+
+    result = await EventScoreRepository(db).fetch_scores(2, SINCE)
+
+    assert result == [_stored_score(UUID(int=n)) for n in (1, 2, 3)]
+    assert db.fetch_all.await_args_list == [
+        mock.call(repository_module._SELECT_EVENT_SCORES_PAGE_SQL, SINCE, UUID(int=0), 2),
+        mock.call(repository_module._SELECT_EVENT_SCORES_PAGE_SQL, SINCE, UUID(int=2), 2),
+    ]
+
+
+async def fetch_scores_full_last_page(db):
+    """A full last page needs one more, empty, page to end the read."""
+    db.fetch_all.side_effect = [_rows(UUID(int=1), UUID(int=2)), []]
+
+    result = await EventScoreRepository(db).fetch_scores(2, SINCE)
+
+    assert result == [_stored_score(UUID(int=n)) for n in (1, 2)]
+    assert db.fetch_all.await_args_list == [
+        mock.call(repository_module._SELECT_EVENT_SCORES_PAGE_SQL, SINCE, UUID(int=0), 2),
+        mock.call(repository_module._SELECT_EVENT_SCORES_PAGE_SQL, SINCE, UUID(int=2), 2),
+    ]
+
+
+async def fetch_scores_none(db):
+    db.fetch_all.return_value = []
+
+    assert await EventScoreRepository(db).fetch_scores(2, SINCE) == []
 
 
 def get_event_score_repository_not_initialized():

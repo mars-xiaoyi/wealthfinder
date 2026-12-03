@@ -27,6 +27,7 @@ from app.config import (
     HttpConfig,
     LLMConfig,
     RedisConfig,
+    ScoreCacheConfig,
     ScoringConfig,
 )
 from app.db.connection import DatabaseClient
@@ -107,6 +108,12 @@ def config():
             admin_api_url="http://admin:8080",
             total_active_sources_default=4,
             event_type_score=[],
+        ),
+        score_cache=ScoreCacheConfig(
+            noise_filter_threshold=3.0,
+            recency_decay_lambda=0.1,
+            retention_days=90,
+            full_fetch_page_size=1000,
         ),
     )
 

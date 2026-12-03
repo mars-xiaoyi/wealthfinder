@@ -23,8 +23,10 @@ from app.logger import configure_logging, get_logger
 from app.persistent.entity_event_repository import create_entity_event_repository
 from app.persistent.event_repository import create_event_repository
 from app.persistent.event_score_repository import create_event_score_repository
+from app.persistent.score_cache_store import create_score_cache_store
 from app.redis.state_client import create_state_client
 from app.redis.stream_client import create_stream_client
+from app.score_cache.score_cache_service import create_score_cache_service
 from app.scoring.scoring_consumer import ScoringConsumer
 from app.scoring.scoring_service import create_scoring_service
 
@@ -57,6 +59,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         create_event_repository()
         create_event_score_repository()
         create_event_aggregation_store()
+        create_score_cache_store()
 
         # Eager, blocking HK Stock List load. Unlike the infra above, a failure must not abort
         # startup: refresh_hk_stock_list() leaves an empty fallback cache, and GET /v1/health
@@ -85,6 +88,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         create_scoring_service(config.scoring)
         scoring_consumer = ScoringConsumer(scoring_worker_pool, config.scoring, config.redis)
+        score_cache_service = create_score_cache_service(config.score_cache)
+
+        # Eager, blocking cache build before any layer Task starts. Like the HK Stock List
+        # load, a failure must not abort startup: the cache just has no version yet.
+        try:
+            await score_cache_service.build_initial_version()
+        except Exception:
+            logger.critical("Cache: startup build failed", exc_info=True)
 
         layer_tasks: dict[Layer, asyncio.Task[None]] = {}
         shutting_down = False

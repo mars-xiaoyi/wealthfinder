@@ -6,6 +6,7 @@ class ErrorCategory(StrEnum):
 
     ADMIN_CLIENT = "ADMIN_CLIENT"
     AGGREGATION = "AGGREGATION"
+    SCORE_CACHE = "SCORE_CACHE"
     COMMON = "COMMON"
     CONFIG = "CONFIG"
     DB = "DB"

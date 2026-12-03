@@ -20,6 +20,7 @@ from app.config import (
     HttpConfig,
     LLMConfig,
     RedisConfig,
+    ScoreCacheConfig,
     ScoringConfig,
 )
 
@@ -76,6 +77,12 @@ CONFIG = AppConfig(
         total_active_sources_default=4,
         event_type_score=[],
     ),
+    score_cache=ScoreCacheConfig(
+        noise_filter_threshold=3.0,
+        recency_decay_lambda=0.1,
+        retention_days=90,
+        full_fetch_page_size=1000,
+    ),
 )
 
 # Distinct pools, so each consumer can be checked to get its own.
@@ -90,7 +97,7 @@ def reset_layer_tasks(monkeypatch):
 
 
 @pytest.fixture
-def infra():
+def infra(monkeypatch):
     """Patch every create_X() main.py calls; a shared parent mock records call order."""
     calls = MagicMock()
     db, redis_stream, redis_state = AsyncMock(), AsyncMock(), AsyncMock()
@@ -141,6 +148,10 @@ def infra():
         return_value=MagicMock(start=_consume_until_cancelled("scoring_consumer"))
     )
     worker_pool_cls = MagicMock(side_effect=[ENTITY_ANALYSIS_POOL, SCORING_POOL])
+    create_score_cache_store = MagicMock()
+    score_cache_service = MagicMock()
+    score_cache_service.build_initial_version = AsyncMock()
+    create_score_cache_service = MagicMock(return_value=score_cache_service)
     calls.attach_mock(create_db, "create_db_client")
     calls.attach_mock(create_stream, "create_stream_client")
     calls.attach_mock(create_state, "create_state_client")
@@ -160,31 +171,32 @@ def infra():
     calls.attach_mock(aggregation_consumer_cls, "AggregationConsumer")
     calls.attach_mock(create_scoring_service, "create_scoring_service")
     calls.attach_mock(scoring_consumer_cls, "ScoringConsumer")
-    with (
-        mock.patch.object(main_module, "load_config", return_value=CONFIG),
-        mock.patch.object(main_module, "create_db_client", create_db),
-        mock.patch.object(main_module, "create_stream_client", create_stream),
-        mock.patch.object(main_module, "create_state_client", create_state),
-        mock.patch.object(main_module, "create_http_client", create_http),
-        mock.patch.object(main_module, "refresh_hk_stock_list", refresh),
-        mock.patch.object(main_module, "create_llm_adapter", create_llm),
-        mock.patch.object(main_module, "create_news_client", create_news),
-        mock.patch.object(main_module, "create_admin_client", create_admin),
-        mock.patch.object(main_module, "create_entity_event_repository", create_repository),
-        mock.patch.object(main_module, "create_event_repository", create_event_repository),
-        mock.patch.object(
-            main_module, "create_event_score_repository", create_event_score_repository
-        ),
-        mock.patch.object(main_module, "create_entity_analysis_service", create_service),
-        mock.patch.object(main_module, "WorkerPool", worker_pool_cls),
-        mock.patch.object(main_module, "CleanedNewsConsumer", consumer_cls),
-        mock.patch.object(main_module, "create_event_aggregation_store", create_store),
-        mock.patch.object(main_module, "create_aggregation_service", create_aggregation_service),
-        mock.patch.object(main_module, "AggregationConsumer", aggregation_consumer_cls),
-        mock.patch.object(main_module, "create_scoring_service", create_scoring_service),
-        mock.patch.object(main_module, "ScoringConsumer", scoring_consumer_cls),
-    ):
-        yield calls
+    calls.attach_mock(create_score_cache_store, "create_score_cache_store")
+    calls.attach_mock(create_score_cache_service, "create_score_cache_service")
+    calls.attach_mock(score_cache_service.build_initial_version, "build_initial_cache_version")
+    monkeypatch.setattr(main_module, "load_config", MagicMock(return_value=CONFIG))
+    monkeypatch.setattr(main_module, "create_db_client", create_db)
+    monkeypatch.setattr(main_module, "create_stream_client", create_stream)
+    monkeypatch.setattr(main_module, "create_state_client", create_state)
+    monkeypatch.setattr(main_module, "create_http_client", create_http)
+    monkeypatch.setattr(main_module, "refresh_hk_stock_list", refresh)
+    monkeypatch.setattr(main_module, "create_llm_adapter", create_llm)
+    monkeypatch.setattr(main_module, "create_news_client", create_news)
+    monkeypatch.setattr(main_module, "create_admin_client", create_admin)
+    monkeypatch.setattr(main_module, "create_entity_event_repository", create_repository)
+    monkeypatch.setattr(main_module, "create_event_repository", create_event_repository)
+    monkeypatch.setattr(main_module, "create_event_score_repository", create_event_score_repository)
+    monkeypatch.setattr(main_module, "create_entity_analysis_service", create_service)
+    monkeypatch.setattr(main_module, "WorkerPool", worker_pool_cls)
+    monkeypatch.setattr(main_module, "CleanedNewsConsumer", consumer_cls)
+    monkeypatch.setattr(main_module, "create_event_aggregation_store", create_store)
+    monkeypatch.setattr(main_module, "create_aggregation_service", create_aggregation_service)
+    monkeypatch.setattr(main_module, "AggregationConsumer", aggregation_consumer_cls)
+    monkeypatch.setattr(main_module, "create_scoring_service", create_scoring_service)
+    monkeypatch.setattr(main_module, "ScoringConsumer", scoring_consumer_cls)
+    monkeypatch.setattr(main_module, "create_score_cache_store", create_score_cache_store)
+    monkeypatch.setattr(main_module, "create_score_cache_service", create_score_cache_service)
+    return calls
 
 
 def _call_names(calls: MagicMock) -> list[str]:
@@ -203,6 +215,7 @@ STARTUP_CALLS = [
     "create_event_repository",
     "create_event_score_repository",
     "create_event_aggregation_store",
+    "create_score_cache_store",
     "refresh_hk_stock_list",
     "WorkerPool",
     "create_entity_analysis_service",
@@ -212,6 +225,8 @@ STARTUP_CALLS = [
     "WorkerPool",
     "create_scoring_service",
     "ScoringConsumer",
+    "create_score_cache_service",
+    "build_initial_cache_version",
     "consumer_started",
     "aggregation_consumer_started",
     "scoring_consumer_started",
@@ -264,6 +279,9 @@ async def lifespan(infra):
         )
         infra.create_scoring_service.assert_called_once_with(CONFIG.scoring)
         infra.ScoringConsumer.assert_called_once_with(SCORING_POOL, CONFIG.scoring, CONFIG.redis)
+        infra.create_score_cache_store.assert_called_once_with()
+        infra.create_score_cache_service.assert_called_once_with(CONFIG.score_cache)
+        infra.build_initial_cache_version.assert_awaited_once_with()
 
         layer_tasks = layer_tasks_module.get_layer_tasks()
         assert set(layer_tasks) == {"entity_analysis", "aggregation", "scoring"}
@@ -294,6 +312,27 @@ async def lifespan(infra):
 async def lifespan_hk_stock_list_load_failed(infra, error):
     """Unlike the infra connects, a failed HK Stock List load must not abort startup."""
     infra.refresh_hk_stock_list.side_effect = error
+
+    async with main_module.lifespan(FastAPI()):
+        await asyncio.sleep(0)  # let the consumer Tasks start
+        assert _call_names(infra) == STARTUP_CALLS
+
+    assert _call_names(infra) == STARTUP_CALLS + SHUTDOWN_CALLS
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            ServiceUnavailableError("database unreachable", category=ErrorCategory.DB),
+            id="sapi_error",
+        ),
+        pytest.param(redis.exceptions.ConnectionError("down"), id="unanticipated"),
+    ],
+)
+async def lifespan_cache_startup_build_failed(infra, error):
+    """A failed startup cache build must not abort startup either."""
+    infra.build_initial_cache_version.side_effect = error
 
     async with main_module.lifespan(FastAPI()):
         await asyncio.sleep(0)  # let the consumer Tasks start

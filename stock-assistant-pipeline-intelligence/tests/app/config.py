@@ -79,10 +79,18 @@ def load_config_defaults():
         EventTypeScore(EventTypeEnum.DIVIDEND, 6.0),
         EventTypeScore(EventTypeEnum.GENERAL_ANNOUNCEMENT, 4.0),
     ]
+    assert config.score_cache.noise_filter_threshold == 3.0
+    assert config.score_cache.recency_decay_lambda == 0.1
+    assert config.score_cache.retention_days == 90
+    assert config.score_cache.full_fetch_page_size == 1000
 
 
 def load_config_overrides(monkeypatch):
     monkeypatch.setenv("DB_POOL_SIZE", "25")
+    monkeypatch.setenv("NOISE_FILTER_THRESHOLD", "4.5")
+    monkeypatch.setenv("RECENCY_DECAY_LAMBDA", "0.25")
+    monkeypatch.setenv("CACHE_RETENTION_DAYS", "30")
+    monkeypatch.setenv("CACHE_FULL_FETCH_PAGE_SIZE", "50")
     monkeypatch.setenv("DB_CLOSE_TIMEOUT_S", "3")
     monkeypatch.setenv("DB_WRITE_MAX_RETRY", "5")
     monkeypatch.setenv("DB_RETRY_BASE_WAIT_MS", "50")
@@ -173,6 +181,10 @@ def load_config_overrides(monkeypatch):
         EventTypeScore(EventTypeEnum.DIVIDEND, 7.5),
         EventTypeScore(EventTypeEnum.GENERAL_ANNOUNCEMENT, 8.5),
     ]
+    assert config.score_cache.noise_filter_threshold == 4.5
+    assert config.score_cache.recency_decay_lambda == 0.25
+    assert config.score_cache.retention_days == 30
+    assert config.score_cache.full_fetch_page_size == 50
 
 
 @pytest.mark.parametrize("missing", list(REQUIRED_ENV))
