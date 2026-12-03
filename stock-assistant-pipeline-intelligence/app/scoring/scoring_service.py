@@ -7,6 +7,7 @@ from uuid import UUID
 
 from app.common.error_categories import ErrorCategory
 from app.common.errors import SAPIError, ServiceUnavailableError
+from app.common.score_helper import compute_abs_final_score
 from app.config import ScoringConfig
 from app.llm.errors import LLMError
 from app.logger import get_logger
@@ -52,8 +53,10 @@ def _score_fusion(
     else:
         direction = 1 if sentiment_agg.weighted_signed_score >= 0 else -1
     base_rule_score = rule_score.base_rule_score
-    raw_final_score = base_rule_score * direction * 0.67 + llm_score.stock_impact_score * 0.33 * 2
-    return _FusedScore(direction, base_rule_score, abs(raw_final_score))
+    abs_final_score = compute_abs_final_score(
+        base_rule_score * direction, llm_score.stock_impact_score
+    )
+    return _FusedScore(direction, base_rule_score, abs_final_score)
 
 
 class ScoringService:

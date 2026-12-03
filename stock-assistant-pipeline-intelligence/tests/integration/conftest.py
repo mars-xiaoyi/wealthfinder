@@ -67,6 +67,10 @@ OPTIONAL_ENV = (
     "SCORING_MAX_RETRY",
     "SOURCE_CONFIG_TTL_S",
     "MWP_ADMIN_API_URL",
+    "NOISE_FILTER_THRESHOLD",
+    "RECENCY_DECAY_LAMBDA",
+    "CACHE_RETENTION_DAYS",
+    "CACHE_FULL_FETCH_PAGE_SIZE",
 )
 # A project id for cases that never call Vertex AI; nothing is sent to it.
 PLACEHOLDER_VERTEX_PROJECT = "sapi-integration-test"

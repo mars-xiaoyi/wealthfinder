@@ -96,6 +96,14 @@ class ScoringConfig:
 
 
 @dataclass
+class ScoreCacheConfig:
+    noise_filter_threshold: float  # env: NOISE_FILTER_THRESHOLD (default 3.0)
+    recency_decay_lambda: float  # env: RECENCY_DECAY_LAMBDA (default 0.1)
+    retention_days: int  # env: CACHE_RETENTION_DAYS (default 90)
+    full_fetch_page_size: int  # env: CACHE_FULL_FETCH_PAGE_SIZE (default 1000)
+
+
+@dataclass
 class AppConfig:
     db: DatabaseConfig
     http: HttpConfig
@@ -105,6 +113,7 @@ class AppConfig:
     entity_analysis: EntityAnalysisConfig
     aggregation: AggregationConfig
     scoring: ScoringConfig
+    score_cache: ScoreCacheConfig
 
 
 _config: AppConfig | None = None
@@ -197,6 +206,12 @@ def load_config() -> AppConfig:
                 EventTypeScore(event_type=event_type, score=float(os.environ.get(env, default)))
                 for event_type, (env, default) in _EVENT_TYPE_SCORE_ENV.items()
             ],
+        ),
+        score_cache=ScoreCacheConfig(
+            noise_filter_threshold=float(os.environ.get("NOISE_FILTER_THRESHOLD", "3.0")),
+            recency_decay_lambda=float(os.environ.get("RECENCY_DECAY_LAMBDA", "0.1")),
+            retention_days=int(os.environ.get("CACHE_RETENTION_DAYS", "90")),
+            full_fetch_page_size=int(os.environ.get("CACHE_FULL_FETCH_PAGE_SIZE", "1000")),
         ),
     )
     return _config

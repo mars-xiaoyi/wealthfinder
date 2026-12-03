@@ -14,6 +14,17 @@ class RedisStateClient:
     def __init__(self, client: redis.asyncio.Redis) -> None:
         self._client = client
 
+    async def get(self, key: str) -> str | None:
+        """Return the value at key, or None if the key does not exist."""
+        value: str | None = await self._client.get(key)
+        return value
+
+    async def incr(self, key: str) -> int:
+        """Add one to the counter at key, starting from 0 if it does not exist, and return the
+        new value."""
+        value: int = await self._client.incr(key)
+        return value
+
     async def hgetall(self, key: str) -> dict[str, str] | None:
         """Return every field of the hash at key, or None if the key does not exist."""
         response = self._client.hgetall(key)

@@ -25,6 +25,30 @@ def redis_mock():
     return client
 
 
+async def get_success(redis_mock):
+    redis_mock.get = AsyncMock(return_value="7")
+
+    value = await RedisStateClient(redis_mock).get("morning_brief:current_version")
+
+    assert value == "7"
+    redis_mock.get.assert_awaited_once_with("morning_brief:current_version")
+
+
+async def get_missing_key(redis_mock):
+    redis_mock.get = AsyncMock(return_value=None)
+
+    assert await RedisStateClient(redis_mock).get("morning_brief:current_version") is None
+
+
+async def incr_success(redis_mock):
+    redis_mock.incr = AsyncMock(return_value=8)
+
+    value = await RedisStateClient(redis_mock).incr("morning_brief:version_counter")
+
+    assert value == 8
+    redis_mock.incr.assert_awaited_once_with("morning_brief:version_counter")
+
+
 async def hgetall_success(redis_mock):
     redis_mock.hgetall = AsyncMock(return_value={"event_id": "e1"})
 

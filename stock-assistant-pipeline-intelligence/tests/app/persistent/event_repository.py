@@ -254,6 +254,23 @@ async def fetch_aggregation_updated_at_not_found(db):
     assert await EventRepository(db).fetch_aggregation_updated_at(EVENT_ID) is None
 
 
+async def fetch_events_success(db):
+    db.fetch_all.return_value = [_row(), _row(OTHER_EVENT_ID)]
+
+    result = await EventRepository(db).fetch_events([EVENT_ID, OTHER_EVENT_ID])
+
+    assert result == [_persisted_event(), _persisted_event(OTHER_EVENT_ID)]
+    db.fetch_all.assert_awaited_once_with(
+        repository_module._SELECT_EVENTS_SQL, [EVENT_ID, OTHER_EVENT_ID]
+    )
+
+
+async def fetch_events_none(db):
+    db.fetch_all.return_value = []
+
+    assert await EventRepository(db).fetch_events([EVENT_ID]) == []
+
+
 async def fetch_unpublished_events_success(db):
     db.fetch_all.return_value = [_row(), _row(OTHER_EVENT_ID)]
 
