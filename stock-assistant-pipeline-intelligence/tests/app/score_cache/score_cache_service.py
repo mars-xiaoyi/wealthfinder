@@ -59,10 +59,9 @@ SUMMARY = BriefSummary(
 def _event(
     event_id: UUID,
     *,
-    summarized: bool = True,
+    secondary_types: bool = True,
     aggregation_updated_at: datetime = AGGREGATION_UPDATED_AT,
 ) -> Event:
-    """A stored Event; one not yet summarized has no secondary types either."""
     return Event(
         event_id=event_id,
         exchange="HKEX",
@@ -70,12 +69,12 @@ def _event(
         event_type_primary=EventTypeEnum.EARNINGS,
         first_seen_at=FIRST_SEEN_AT,
         last_seen_at=LAST_SEEN_AT,
-        event_type_secondary=[EventTypeEnum.DIVIDEND] if summarized else None,
+        event_type_secondary=[EventTypeEnum.DIVIDEND] if secondary_types else None,
         source_list=[
             EntitySource("HKEX", "https://example.com/1", FIRST_SEEN_AT),
             EntitySource("MINGPAO", "https://example.com/2", LAST_SEEN_AT),
         ],
-        brief_summary=VersionedMetadata("v1.0.0", SUMMARY) if summarized else None,
+        brief_summary=VersionedMetadata("v1.0.0", SUMMARY),
         aggregation_updated_at=aggregation_updated_at,
     )
 
@@ -115,7 +114,7 @@ def _record_json(
     stored_base_rule_score: float,
     direction: int,
     stock_impact_score: float,
-    summarized: bool = True,
+    secondary_types: bool = True,
     aggregation_updated_at: datetime = AGGREGATION_UPDATED_AT,
 ) -> dict:
     return {
@@ -128,7 +127,7 @@ def _record_json(
         "first_seen_at": "2026-09-08T01:00:00+00:00",
         "last_seen_at": "2026-09-08T03:00:00+00:00",
         "event": {
-            "event_type_secondary": ["DIVIDEND"] if summarized else [],
+            "event_type_secondary": ["DIVIDEND"] if secondary_types else [],
             "source_count": 2,
             "source_list": [
                 {
@@ -142,9 +141,9 @@ def _record_json(
                     "published_at": "2026-09-08T03:00:00+00:00",
                 },
             ],
-            "summary_short": "騰訊業績超預期" if summarized else None,
-            "summary_full": "騰訊季度收入按年增長，盈利勝預期。" if summarized else None,  # noqa: RUF001
-            "key_numbers": ["收入增長 12%"] if summarized else [],
+            "summary_short": "騰訊業績超預期",
+            "summary_full": "騰訊季度收入按年增長，盈利勝預期。",  # noqa: RUF001
+            "key_numbers": ["收入增長 12%"],
             "aggregation_updated_at": aggregation_updated_at.isoformat(),
         },
         "score": {
@@ -177,7 +176,7 @@ def event_repository(monkeypatch):
     """An EventRepository holding every Event it is asked for."""
     repo = AsyncMock(spec=EventRepository)
     repo.fetch_events.side_effect = lambda event_ids: [
-        _event(event_id, summarized=event_id != E2) for event_id in event_ids
+        _event(event_id, secondary_types=event_id != E2) for event_id in event_ids
     ]
     monkeypatch.setattr(event_repository_module, "_event_repository", repo)
     return repo
@@ -205,7 +204,7 @@ async def build_initial_version_success(event_repository, event_score_repository
     score; the Events are read a page at a time."""
     event_score_repository.fetch_scores.return_value = [
         _score(E1, 6.0, 6.0, 1, 3.0),
-        _score(E2, 3.0, 4.0, 1, 0.0),  # exactly the threshold, not summarized yet
+        _score(E2, 3.0, 4.0, 1, 0.0),  # exactly the threshold, no secondary types
         _score(E3, 2.9, 8.0, 1, 0.0),  # below the threshold, though its display score is not
         _score(E4, 4.5, 6.0, -1, -1.0),
     ]
@@ -252,7 +251,7 @@ async def build_initial_version_success(event_repository, event_score_repository
             stored_base_rule_score=4.0,
             direction=1,
             stock_impact_score=0.0,
-            summarized=False,
+            secondary_types=False,
         ),
     ]
     assert "騰訊業績超預期" in events_json

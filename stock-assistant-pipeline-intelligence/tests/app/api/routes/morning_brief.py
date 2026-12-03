@@ -7,6 +7,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from app.api import main as api_main
 from app.api.routes import morning_brief
@@ -93,6 +94,14 @@ def _cached_record(event_id: UUID) -> ScoreCacheRecord:
 
 def _stored_version(*event_ids: UUID) -> str:
     return json.dumps([_cached_record(event_id).to_dict() for event_id in event_ids])
+
+
+def _stored_record(**event_values: object) -> str:
+    """A stored version holding B, with event_values replacing values of its event detail."""
+    values = _cached_record(B).to_dict()
+    assert isinstance(values["event"], dict)
+    values["event"].update(event_values)
+    return json.dumps([values])
 
 
 def _served_event(event_id: UUID) -> ScoredEventRecord:
@@ -235,6 +244,7 @@ async def get_morning_brief_never_built(cache_store):
         ),
         pytest.param("[1]", TypeError, id="not_a_record"),
         pytest.param('[{"event_id": 5}]', AttributeError, id="wrong_type"),
+        pytest.param(_stored_record(source_count="many"), ValidationError, id="rejected_value"),
     ],
 )
 async def get_morning_brief_unparsable_version(cache_store, stored, cause):
@@ -259,6 +269,9 @@ async def _get(query: str) -> httpx.Response:
     [
         pytest.param("", "stocks", id="stocks_missing"),
         pytest.param("?stocks=", "stocks", id="stocks_empty"),
+        pytest.param("?stocks=,", "stocks", id="stocks_only_commas"),
+        pytest.param("?stocks=00700,%2009988", "stocks", id="stocks_with_space"),
+        pytest.param("?stocks=700", "stocks", id="stocks_not_five_digits"),
         pytest.param("?stocks=00700&k=0", "k", id="k_below_range"),
         pytest.param("?stocks=00700&k=51", "k", id="k_above_range"),
         pytest.param("?stocks=00700&k=five", "k", id="k_not_an_integer"),

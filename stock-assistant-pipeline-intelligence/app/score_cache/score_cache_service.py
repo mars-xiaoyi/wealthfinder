@@ -24,8 +24,8 @@ class ScoreCacheEventDetail:
     event_type_secondary: list[EventTypeEnum]
     source_count: int
     source_list: list[EntitySource]
-    summary_short: str | None
-    summary_full: str | None
+    summary_short: str
+    summary_full: str
     key_numbers: list[str]
     aggregation_updated_at: datetime  # internal: input to recompute recency
 
@@ -186,7 +186,9 @@ def _to_cache_record(event: Event, score: EventScore, recency: RecencyScore) -> 
     # Set on every stored Event.
     assert event.source_list is not None and event.source_count is not None
     assert event.aggregation_updated_at is not None
-    brief = event.brief_summary.output if event.brief_summary is not None else None
+    # Scoring stores an Event's brief summary before its score.
+    assert event.brief_summary is not None
+    brief = event.brief_summary.output
     return ScoreCacheRecord(
         event_id=event.event_id,
         exchange=event.exchange,
@@ -200,9 +202,9 @@ def _to_cache_record(event: Event, score: EventScore, recency: RecencyScore) -> 
             event_type_secondary=event.event_type_secondary or [],
             source_count=event.source_count,
             source_list=event.source_list,
-            summary_short=brief.summary_short if brief is not None else None,
-            summary_full=brief.summary_full if brief is not None else None,
-            key_numbers=brief.key_numbers if brief is not None else [],
+            summary_short=brief.summary_short,
+            summary_full=brief.summary_full,
+            key_numbers=brief.key_numbers,
             aggregation_updated_at=event.aggregation_updated_at,
         ),
         score=ScoreCacheScoreDetail(
