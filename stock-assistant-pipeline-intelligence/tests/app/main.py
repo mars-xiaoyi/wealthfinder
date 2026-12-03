@@ -331,6 +331,7 @@ _MONITORED_LAYERS = pytest.mark.parametrize(
         pytest.param(
             "aggregation", "AggregationConsumer", "aggregation_consumer", id="aggregation"
         ),
+        pytest.param("scoring", "ScoringConsumer", "scoring_consumer", id="scoring"),
     ],
 )
 
