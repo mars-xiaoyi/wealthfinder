@@ -665,7 +665,7 @@ GET /health
 
 ### 7.2 Morning Brief Endpoint
 
-`GET /morning-brief?stocks=00700,09988,03690&k=20` — `stocks` is a comma-separated list of bare HK stock codes from the client watchlist, no market suffix, the same canonical form as `events[].stock_code` (a deliberate change from an earlier `.HK`-suffixed convention, made while neither SAPI nor its client integration is implemented yet; the client's own watchlist storage, PRD §3.2, needs to match this bare form). `k` caps the result count, default `TOP_K_DEFAULT`. Exact request/response schema: implementation.md §3.5, `docs/api.md`.
+`GET /morning-brief?stocks=00700&stocks=09988&stocks=03690&k=20` — `stocks` is a list of bare HK stock codes, one repeated parameter each, from the client watchlist, no market suffix, the same canonical form as `events[].stock_code` (a deliberate change from an earlier `.HK`-suffixed convention, made while neither SAPI nor its client integration is implemented yet; the client's own watchlist storage, PRD §3.2, needs to match this bare form). `k` caps the result count, default `TOP_K_DEFAULT`. Exact request/response schema: implementation.md §3.5, `docs/api.md`.
 
 ### 7.3 Server Processing Logic
 

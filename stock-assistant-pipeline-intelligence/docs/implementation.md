@@ -5353,13 +5353,12 @@ CACHE_UNAVAILABLE = "SAPI-5001"            # Morning Brief cache has no current 
 
 #### `app/common/error_categories.py` — Error Categories
 
-The part of SAPI an error was raised from. Every raise site sets one, by where the raising code lives: anything under `app/common/` uses `COMMON`, except the HK Stock List (§4.2), which has its own; other packages use their own member (`app/clients/admin_client.py` → `ADMIN_CLIENT`, `app/aggregation/` → `AGGREGATION`, `app/config.py` → `CONFIG`, `app/db/` → `DB`, `app/entity_analysis/` → `ENTITY_ANALYSIS`, `app/llm/` → `LLM`, `app/clients/news_client.py` → `NEWS_CLIENT`, `app/redis/` → `REDIS`, `app/scoring/` → `SCORING`, `app/api/` → `API`). Each ticket adds the members it first uses. Raise-site samples elsewhere in this doc leave `category` out; every real raise site passes one.
+The part of SAPI an error was raised from. Every raise site sets one, by where the raising code lives: anything under `app/common/` uses `COMMON`, except the HK Stock List (§4.2), which has its own; other packages use their own member (`app/clients/admin_client.py` → `ADMIN_CLIENT`, `app/aggregation/` → `AGGREGATION`, `app/config.py` → `CONFIG`, `app/db/` → `DB`, `app/entity_analysis/` → `ENTITY_ANALYSIS`, `app/llm/` → `LLM`, `app/clients/news_client.py` → `NEWS_CLIENT`, `app/redis/` → `REDIS`, `app/scoring/` → `SCORING`; the Morning Brief route, §15.3, reads the cache, so it uses `SCORE_CACHE`). Each ticket adds the members it first uses. Raise-site samples elsewhere in this doc leave `category` out; every real raise site passes one.
 
 ```python
 class ErrorCategory(StrEnum):
     ADMIN_CLIENT = "ADMIN_CLIENT"
     AGGREGATION = "AGGREGATION"
-    API = "API"
     COMMON = "COMMON"
     CONFIG = "CONFIG"
     DB = "DB"
@@ -5425,8 +5424,7 @@ class ParseError(SAPIError):
     """Structured or unstructured content couldn't be parsed: a code/schema issue, not an
     availability one."""
     error_type = ErrorType.PARSE
-    error_code = error_codes.PARSE_ERROR
-    message = "Content could not be parsed"
+    error_code = error_codes.PARSE_ERROR   # message stays the generic "Internal server error"
 ```
 
 **Exception handlers** live in `app/api/error_handlers.py`: an `HTTP_STATUS` table (`SAPIError` class → HTTP status), `to_error_response(exc) -> ErrorResponse`, and `register_error_handlers(app)`, which `create_app()` calls. One `sapi_error_handler`, registered for the `SAPIError` base class, serves every `SAPIError`: its status is the table's entry for the error's class or nearest listed base class, else 500, and it reads `exc.error_code`/`.message`/`.dev_message`/`.log_level` off the exception. `unhandled_error_handler`, registered for `Exception`, catches anything else: it logs at `ERROR` and returns 500 `COMMON-5000`. `RequestValidationError` (third-party) gets its own handler.
@@ -5436,11 +5434,10 @@ class ParseError(SAPIError):
 | `RequestValidationError` (Pydantic) | HTTP 400; field failure → `COMMON-4001` with `detail.errors`; malformed JSON (`type == "json_invalid"`) → `COMMON-4000` |
 | `NotFoundError` | HTTP 404, `COMMON-4004` |
 | `ServiceUnavailableError` | HTTP 503, `exc.error_code` — `COMMON-5001` by default, `COMMON-5002` from `upstream_unavailable()` |
-| `MorningBriefCacheUnavailableError` | HTTP 503, `SAPI-5001` (§15.3 below) |
 | `ParseError` | HTTP 500, `COMMON-6000` (e.g. §4.2's HK Stock List; a code/schema issue, not an availability one, so it gets its own code rather than folding into `COMMON-5000` below) |
 | General `Exception` | HTTP 500, `COMMON-5000` |
 
-A `SAPIError` response is `ErrorResponse(error_code=exc.error_code, message=exc.message)`, with `detail` left `{}`. `detail` is filled only by errors that must tell the caller more, such as `COMMON-4001`'s field list (api.md §1.4). `dev_message` carries the occurrence's technical details, including the underlying exception's (`str(exc)`, `{exc!r}`), and never leaves SAPI: each handler logs it exactly once, as the log entry's message, at `exc.log_level`, with `exc_info=exc`. `log_level` is `ERROR` for an error that needs a code or config change, `WARNING` for a transient one that needs none (`upstream_unavailable()`).
+`message` is the generic "Internal server error" for every error the caller can do nothing about; only errors the caller can act on (a rejected request, "Service unavailable" to retry later) say more. A `SAPIError` response is `ErrorResponse(error_code=exc.error_code, message=exc.message)`, with `detail` left `{}`. `detail` is filled only by errors that must tell the caller more, such as `COMMON-4001`'s field list (api.md §1.4). `dev_message` carries the occurrence's technical details, including the underlying exception's (`str(exc)`, `{exc!r}`), and never leaves SAPI: each handler logs it exactly once, as the log entry's message, at `exc.log_level`, with `exc_info=exc`. `log_level` is `ERROR` for an error that needs a code or config change, `WARNING` for a transient one that needs none (`upstream_unavailable()`).
 
 ### 15.2 `app/api/routes/health.py` — `GET /v1/health`
 
@@ -5482,14 +5479,14 @@ status = healthy   (HTTP 200) otherwise
 
 ### 15.3 `app/api/routes/morning_brief.py` — `GET /v1/morning-brief`
 
-#### Handler: `get_morning_brief(stocks: Annotated[str, Query(pattern=r"^\d{5}(,\d{5})*$")], k: Annotated[int | None, Query(ge=1, le=50)] = None) -> MorningBriefResponse`
+#### Handler: `get_morning_brief(stocks: Annotated[list[Annotated[str, StringConstraints(pattern=r"^\d{5}$")]], Query(min_length=1)], top_k: Annotated[int | None, Query(alias="k", ge=1, le=50)] = None) -> MorningBriefResponse`
 
-`stocks` is one or more comma-separated bare 5-digit codes, split by the handler; an omitted `k` means `ScoreCacheConfig.top_k_default` (TOP_K_DEFAULT). The handler reads infra through `get_score_cache_store()` (§10.4) and `get_score_cache_reader()` (§14.8), per §5.4.
+`stocks` is a repeated query parameter (`?stocks=00700&stocks=09988`), one bare 5-digit code each; `k` is `top_k` in the code, and an omitted `k` means `ScoreCacheConfig.top_k_default` (TOP_K_DEFAULT). The handler reads infra through `get_score_cache_store()` (§10.4) and `get_score_cache_reader()` (§14.8), per §5.4.
 
 ```
 Purpose : Serve the current Morning Brief cache, filtered/ranked per stocks
           and k (system-design.md §7.3, api.md §3.3).
-Errors  : HTTP 400 COMMON-4001 on validation (stocks not comma-separated 5-digit codes, k out of [1,50])
+Errors  : HTTP 400 COMMON-4001 on validation (no stocks, a stock not a 5-digit code, k out of [1,50])
           HTTP 503 SAPI-5001 if no cache version has ever been built successfully
           HTTP 503 COMMON-5001 if Redis is unreachable, or the version is replaced on every read
           HTTP 500 COMMON-6000 if the stored version isn't in the form the build writes
@@ -5515,8 +5512,10 @@ async def get_morning_brief(stocks: str, k: int | None = None) -> MorningBriefRe
             # No cache version has ever been built (system-design.md §7.4, api.md §3.3) —
             # SAPI-5001, HTTP 503. Distinct from a built cache that just has no
             # events matching this query, which is a plain 200 with an empty
-            # events array (see §15.4 note below).
-            raise MorningBriefCacheUnavailableError()
+            # events array (see the note below).
+            raise ServiceUnavailableError("no cache version has been built", category=ErrorCategory.SCORE_CACHE,
+                                          error_code=error_codes.CACHE_UNAVAILABLE,
+                                          log_level=logging.WARNING)   # §15.4
         cached = await score_cache_reader.get_records(pointer.version)   # §14.8 — parsed at most once per version
         if cached is not None:
             break
@@ -5526,7 +5525,7 @@ async def get_morning_brief(stocks: str, k: int | None = None) -> MorningBriefRe
 
     records = cached   # already ranked by the build (§14.3) — read-only, shared by every request (§14.8)
 
-    stock_set = set(stocks.split(","))
+    stock_set = set(stocks)
     # Watchlist Events first, then the backfill — each group keeps the version's ranking_key() order;
     # the response keeps this order (api.md §3.3), it isn't re-sorted as one list. No re-scoring here:
     # recency is as of the version's build (system-design.md §6.3), refreshed daily (§14.9).
@@ -5545,15 +5544,9 @@ async def get_morning_brief(stocks: str, k: int | None = None) -> MorningBriefRe
 
 > **`SAPI-5001` vs. the empty-cache response.** `pointer is None` (no cache version has ever been built) is the sole `SAPI-5001` trigger; a built cache with zero matching Events after `NOISE_FILTER_THRESHOLD` filtering is a plain `200` with a non-null `cache_version`/`last_updated` and an empty `events` array — `cache_version`/`last_updated` are never null on a `200` response. system-design.md §7.4 and `docs/api.md` §3.3 match this.
 
-### 15.4 `app/common/errors.py` addition
+### 15.4 `SAPI-5001` — no cache version built
 
-```python
-class MorningBriefCacheUnavailableError(SAPIError):
-    error_type = ErrorType.STORAGE
-    error_code = error_codes.CACHE_UNAVAILABLE
-    message = "Morning brief cache unavailable"
-    log_level = logging.WARNING   # the next successful build clears it, no code or config change
-```
+No error class of its own: the route raises `ServiceUnavailableError` (503) with `error_code=CACHE_UNAVAILABLE` (`SAPI-5001`), so a caller can tell "never built" from an unreachable Redis (`COMMON-5001`). It's logged at `WARNING`: the next successful build clears it, no code or config change.
 
 ### 15.5 `app/api/routes/hk_stock_list_sync.py` — `POST /v1/admin/hk-stock-list-sync`
 

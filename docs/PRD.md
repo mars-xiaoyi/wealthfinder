@@ -504,7 +504,7 @@ Each step boundary is a defined data contract. Steps can be independently tested
 
 **Client request:**
 
-- Client sends: GET /morning-brief?stocks=00700,09988,03690&k=20
+- Client sends: GET /morning-brief?stocks=00700&stocks=09988&stocks=03690&k=20
 
 - Server response: returns Top K pairs prioritising watchlist-matching stocks; appends highest abs_final_score non-matching pairs if fewer than K matches found
 
@@ -547,7 +547,7 @@ Each step boundary is a defined data contract. Steps can be independently tested
 **Morning Brief Request:**
 
 ```
-GET /morning-brief?stocks=00700,09988,03690&k=20
+GET /morning-brief?stocks=00700&stocks=09988&stocks=03690&k=20
 
 Parameters:
 stocks — comma-separated bare HK stock codes from client watchlist, no exchange suffix (same canonical form as stored pairs — no conversion needed either direction)

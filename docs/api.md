@@ -362,7 +362,7 @@ Returns a ranked list of scored Entity-Event Pairs for the Morning Brief. The se
 
 | Parameter | Type | Required | Constraints | Description |
 |---|---|---|---|---|
-| `stocks` | String | Yes | One or more comma-separated 5-digit HK stock codes, no spaces | Client watchlist stock codes, bare (no exchange suffix) e.g. `00700,09988,03690` — same canonical form as `events[].stock_code`, no conversion needed either direction |
+| `stocks` | Array of String | Yes | At least one; each a 5-digit HK stock code. Repeated parameter: `?stocks=00700&stocks=09988` | Client watchlist stock codes, bare (no exchange suffix) e.g. `00700` — same canonical form as `events[].stock_code`, no conversion needed either direction |
 | `k` | Integer | No | 1–50; default `TOP_K_DEFAULT` (20) | Number of events to return |
 
 **Response `HTTP 200` — normal:**
@@ -461,7 +461,7 @@ Returns a ranked list of scored Entity-Event Pairs for the Morning Brief. The se
 
 | Error Code | HTTP Status | Trigger |
 |---|---|---|
-| `COMMON-4001` | 400 | Validation failed: `stocks` missing, empty or not comma-separated 5-digit codes; `k` out of range |
+| `COMMON-4001` | 400 | Validation failed: `stocks` missing, or an item not a 5-digit code; `k` out of range |
 | `SAPI-5001` | 503 | Morning Brief cache unavailable — no successful cache build has ever completed |
 | `COMMON-5001` | 503 | Redis unavailable |
 | `COMMON-6000` | 500 | The stored cache version could not be parsed |
