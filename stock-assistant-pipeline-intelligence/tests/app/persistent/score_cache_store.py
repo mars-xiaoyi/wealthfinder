@@ -3,10 +3,12 @@ from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import redis.exceptions
 
+from app.common.error_categories import ErrorCategory
 from app.common.errors import ServiceUnavailableError
 from app.persistent import score_cache_store as score_cache_store_module
-from app.persistent.score_cache_store import ScoreCacheStore
+from app.persistent.score_cache_store import ScoreCachePointer, ScoreCacheStore
 from app.redis import state_client as state_client_module
 from app.redis.state_client import RedisStateClient
 
@@ -36,6 +38,78 @@ async def get_current_version_never_built(state_client):
     state_client.get.return_value = None
 
     assert await ScoreCacheStore().get_current_version() is None
+
+
+async def get_current_pointer_success(state_client):
+    state_client.mget.return_value = ["7", "2026-09-08T03:00:05+00:00"]
+
+    pointer = await ScoreCacheStore().get_current_pointer()
+
+    assert pointer == ScoreCachePointer(version=7, last_updated=UPDATED_AT)
+    state_client.mget.assert_awaited_once_with(
+        ["morning_brief:current_version", "morning_brief:last_updated"]
+    )
+
+
+async def get_current_pointer_never_built(state_client):
+    state_client.mget.return_value = [None, None]
+
+    assert await ScoreCacheStore().get_current_pointer() is None
+
+
+async def read_cache_version_success(state_client):
+    state_client.get.return_value = '[{"stock_code": "00700"}]'
+
+    assert await ScoreCacheStore().read_cache_version(7) == '[{"stock_code": "00700"}]'
+    state_client.get.assert_awaited_once_with("morning_brief:v7")
+
+
+async def read_cache_version_missing(state_client):
+    state_client.get.return_value = None
+
+    assert await ScoreCacheStore().read_cache_version(7) is None
+
+
+REDIS_UNREACHABLE_ERRORS = [
+    pytest.param(redis.exceptions.ConnectionError("refused"), id="connection_error"),
+    pytest.param(redis.exceptions.TimeoutError("timed out"), id="timeout"),
+]
+
+
+def _assert_redis_unreachable(exc_info, error):
+    assert exc_info.value.error_code == "COMMON-5001"
+    assert exc_info.value.category is ErrorCategory.REDIS
+    assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
+async def get_current_version_redis_unreachable(state_client, error):
+    state_client.get.side_effect = error
+
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        await ScoreCacheStore().get_current_version()
+
+    _assert_redis_unreachable(exc_info, error)
+
+
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
+async def get_current_pointer_redis_unreachable(state_client, error):
+    state_client.mget.side_effect = error
+
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        await ScoreCacheStore().get_current_pointer()
+
+    _assert_redis_unreachable(exc_info, error)
+
+
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
+async def read_cache_version_redis_unreachable(state_client, error):
+    state_client.get.side_effect = error
+
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        await ScoreCacheStore().read_cache_version(7)
+
+    _assert_redis_unreachable(exc_info, error)
 
 
 async def incr_version_counter_success(state_client):

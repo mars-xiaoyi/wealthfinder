@@ -82,6 +82,7 @@ CONFIG = AppConfig(
         recency_decay_lambda=0.1,
         retention_days=90,
         full_fetch_page_size=1000,
+        top_k_default=20,
     ),
 )
 
