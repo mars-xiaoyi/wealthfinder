@@ -3,7 +3,7 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Query, status
-from pydantic import ValidationError
+from pydantic import StringConstraints, ValidationError
 
 from app.api.schemas import ErrorResponse, MorningBriefResponse
 from app.common import error_codes
@@ -18,8 +18,8 @@ router = APIRouter()
 # A build replacing the version twice in a row between two reads is already unlikely.
 _MAX_POINTER_READS = 3
 
-# One or more comma-separated bare HK stock codes.
-_STOCKS_PATTERN = r"^\d{5}(,\d{5})*$"
+# A bare HK stock code.
+_StockCode = Annotated[str, StringConstraints(pattern=r"^\d{5}$")]
 
 
 @router.get(
@@ -32,12 +32,12 @@ _STOCKS_PATTERN = r"^\d{5}(,\d{5})*$"
     },
 )
 async def get_morning_brief(
-    stocks: Annotated[str, Query(pattern=_STOCKS_PATTERN)],
+    stocks: Annotated[list[_StockCode], Query(min_length=1)],
     top_k: Annotated[int | None, Query(alias="k", ge=1, le=50)] = None,
 ) -> MorningBriefResponse:
     """
-    Return the current cache version's top_k Events: those of the comma-separated stocks
-    first, then the best of the rest, each group in the version's ranking order.
+    Return the current cache version's top_k Events: those of the stocks first, then the best
+    of the rest, each group in the version's ranking order.
     Error raised when no cache version has been built yet, or when the version keeps being
     replaced while it is read.
     """
@@ -64,7 +64,7 @@ async def get_morning_brief(
         )
 
     records = _parse_records(pointer.version, raw)
-    watchlist = set(stocks.split(","))
+    watchlist = set(stocks)
     selected = [record for record in records if record.stock_code in watchlist][:top_k]
     if len(selected) < top_k:
         chosen = {record.event_id for record in selected}

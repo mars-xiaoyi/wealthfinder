@@ -80,4 +80,3 @@ class ParseError(SAPIError):
 
     error_type = ErrorType.PARSE
     error_code = error_codes.PARSE_ERROR
-    message = "Content could not be parsed"

@@ -161,10 +161,10 @@ def cache_store(monkeypatch):
 @pytest.mark.parametrize(
     ("stocks", "k", "served"),
     [
-        pytest.param("00700,09988", 5, [B, C, D, A, E], id="watchlist_then_backfill"),
-        pytest.param("00700,09988", 2, [B, C], id="watchlist_fills_k"),
-        pytest.param("99999", 2, [A, B], id="no_watchlist_match"),
-        pytest.param("00700", None, [B, C, A], id="default_k"),
+        pytest.param(["00700", "09988"], 5, [B, C, D, A, E], id="watchlist_then_backfill"),
+        pytest.param(["00700", "09988"], 2, [B, C], id="watchlist_fills_k"),
+        pytest.param(["99999"], 2, [A, B], id="no_watchlist_match"),
+        pytest.param(["00700"], None, [B, C, A], id="default_k"),
     ],
 )
 async def get_morning_brief_success(cache_store, stocks, k, served):
@@ -184,7 +184,7 @@ async def get_morning_brief_empty_version(cache_store):
     """A built version with no Events is still served, against its version."""
     cache_store.read_cache_version.return_value = "[]"
 
-    response = await morning_brief.get_morning_brief("00700", 5)
+    response = await morning_brief.get_morning_brief(["00700"], 5)
 
     assert response == MorningBriefResponse(cache_version=7, last_updated=LAST_UPDATED, events=[])
 
@@ -199,7 +199,7 @@ async def get_morning_brief_version_replaced(cache_store):
     ]
     cache_store.read_cache_version.side_effect = [None, _stored_version(D)]
 
-    response = await morning_brief.get_morning_brief("09988", 5)
+    response = await morning_brief.get_morning_brief(["09988"], 5)
 
     assert response == MorningBriefResponse(
         cache_version=8, last_updated=replaced_at, events=[_served_event(D)]
@@ -211,7 +211,7 @@ async def get_morning_brief_version_keeps_being_replaced(cache_store):
     cache_store.read_cache_version.return_value = None
 
     with pytest.raises(ServiceUnavailableError) as exc_info:
-        await morning_brief.get_morning_brief("00700", 5)
+        await morning_brief.get_morning_brief(["00700"], 5)
 
     assert exc_info.value.error_code == "COMMON-5001"
     assert exc_info.value.category is ErrorCategory.SCORE_CACHE
@@ -223,7 +223,7 @@ async def get_morning_brief_never_built(cache_store):
     cache_store.get_current_pointer.return_value = None
 
     with pytest.raises(ServiceUnavailableError) as exc_info:
-        await morning_brief.get_morning_brief("00700", 5)
+        await morning_brief.get_morning_brief(["00700"], 5)
 
     assert exc_info.value.error_code == "SAPI-5001"
     assert exc_info.value.category is ErrorCategory.SCORE_CACHE
@@ -248,7 +248,7 @@ async def get_morning_brief_unparsable_version(cache_store, stored, cause):
     cache_store.read_cache_version.return_value = stored
 
     with pytest.raises(ParseError) as exc_info:
-        await morning_brief.get_morning_brief("00700", 5)
+        await morning_brief.get_morning_brief(["00700"], 5)
 
     assert exc_info.value.error_code == "COMMON-6000"
     assert exc_info.value.category is ErrorCategory.SCORE_CACHE
@@ -265,10 +265,10 @@ async def _get(query: str) -> httpx.Response:
     ("query", "field"),
     [
         pytest.param("", "stocks", id="stocks_missing"),
-        pytest.param("?stocks=", "stocks", id="stocks_empty"),
-        pytest.param("?stocks=,", "stocks", id="stocks_only_commas"),
-        pytest.param("?stocks=00700,%2009988", "stocks", id="stocks_with_space"),
-        pytest.param("?stocks=700", "stocks", id="stocks_not_five_digits"),
+        pytest.param("?stocks=", "stocks.0", id="stocks_empty"),
+        pytest.param("?stocks=00700,09988", "stocks.0", id="stocks_comma_separated"),
+        pytest.param("?stocks=00700&stocks=%2009988", "stocks.1", id="stocks_with_space"),
+        pytest.param("?stocks=00700&stocks=700", "stocks.1", id="stocks_not_five_digits"),
         pytest.param("?stocks=00700&k=0", "k", id="k_below_range"),
         pytest.param("?stocks=00700&k=51", "k", id="k_above_range"),
         pytest.param("?stocks=00700&k=five", "k", id="k_not_an_integer"),
