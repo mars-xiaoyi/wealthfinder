@@ -22,11 +22,7 @@ from app.api.schemas import (
     SourceListEntry,
 )
 from app.common.error_categories import ErrorCategory
-from app.common.errors import (
-    MorningBriefCacheUnavailableError,
-    ParseError,
-    ServiceUnavailableError,
-)
+from app.common.errors import ParseError, ServiceUnavailableError
 from app.models.entity_event import EventTypeEnum
 from app.models.event import EntitySource
 from app.models.event_score import RuleScore
@@ -218,7 +214,7 @@ async def get_morning_brief_version_keeps_being_replaced(cache_store):
         await morning_brief.get_morning_brief("00700", 5)
 
     assert exc_info.value.error_code == "COMMON-5001"
-    assert exc_info.value.category is ErrorCategory.API
+    assert exc_info.value.category is ErrorCategory.SCORE_CACHE
     assert exc_info.value.log_level == logging.WARNING
     assert cache_store.get_current_pointer.await_count == 3
 
@@ -226,11 +222,12 @@ async def get_morning_brief_version_keeps_being_replaced(cache_store):
 async def get_morning_brief_never_built(cache_store):
     cache_store.get_current_pointer.return_value = None
 
-    with pytest.raises(MorningBriefCacheUnavailableError) as exc_info:
+    with pytest.raises(ServiceUnavailableError) as exc_info:
         await morning_brief.get_morning_brief("00700", 5)
 
     assert exc_info.value.error_code == "SAPI-5001"
-    assert exc_info.value.category is ErrorCategory.API
+    assert exc_info.value.category is ErrorCategory.SCORE_CACHE
+    assert exc_info.value.log_level == logging.WARNING
     cache_store.read_cache_version.assert_not_awaited()
 
 
@@ -254,7 +251,7 @@ async def get_morning_brief_unparsable_version(cache_store, stored, cause):
         await morning_brief.get_morning_brief("00700", 5)
 
     assert exc_info.value.error_code == "COMMON-6000"
-    assert exc_info.value.category is ErrorCategory.API
+    assert exc_info.value.category is ErrorCategory.SCORE_CACHE
     assert type(exc_info.value.__cause__) is cause
 
 

@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from app.api import error_handlers
 from app.common import error_codes
 from app.common.error_categories import ErrorCategory
-from app.common.errors import MorningBriefCacheUnavailableError, ParseError, ServiceUnavailableError
+from app.common.errors import ParseError, ServiceUnavailableError
 from app.db.errors import DatabaseError
 
 
@@ -31,14 +31,6 @@ def _request() -> Request:
             503,
             error_codes.SERVICE_UNAVAILABLE,
             id="service_unavailable",
-        ),
-        pytest.param(
-            MorningBriefCacheUnavailableError(
-                "no cache version has been built", category=ErrorCategory.API
-            ),
-            503,
-            "SAPI-5001",
-            id="morning_brief_cache_unavailable",
         ),
         pytest.param(
             ParseError("HK Stock List response shape mismatch", category=ErrorCategory.STOCK_LIST),

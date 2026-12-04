@@ -6,12 +6,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.schemas import ErrorResponse
 from app.common import error_codes
-from app.common.errors import (
-    MorningBriefCacheUnavailableError,
-    ParseError,
-    SAPIError,
-    ServiceUnavailableError,
-)
+from app.common.errors import ParseError, SAPIError, ServiceUnavailableError
 from app.logger import get_logger
 
 logger = get_logger(__name__)
@@ -19,7 +14,6 @@ logger = get_logger(__name__)
 # The HTTP status of each SAPIError class; any other SAPIError is a 500.
 HTTP_STATUS: dict[type[SAPIError], int] = {
     ServiceUnavailableError: status.HTTP_503_SERVICE_UNAVAILABLE,
-    MorningBriefCacheUnavailableError: status.HTTP_503_SERVICE_UNAVAILABLE,
     ParseError: status.HTTP_500_INTERNAL_SERVER_ERROR,
 }
 
