@@ -25,6 +25,11 @@ class RedisStateClient:
         value: int = await self._client.incr(key)
         return value
 
+    async def mget(self, keys: list[str]) -> list[str | None]:
+        """Return the value at each key in one atomic read, in order, None for a missing key."""
+        values: list[str | None] = await self._client.mget(keys)
+        return values
+
     async def hgetall(self, key: str) -> dict[str, str] | None:
         """Return every field of the hash at key, or None if the key does not exist."""
         response = self._client.hgetall(key)

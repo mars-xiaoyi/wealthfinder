@@ -2,6 +2,8 @@
 (registry: docs/api.md Appendix). Error classes in app/common/errors.py and per-module
 errors.py files reference these instead of literals."""
 
+MALFORMED_REQUEST = "COMMON-4000"  # Request body is not valid JSON
+VALIDATION_FAILED = "COMMON-4001"  # Request fields failed validation
 INTERNAL_ERROR = "COMMON-5000"  # Unexpected failure inside SAPI
 SERVICE_UNAVAILABLE = (
     "COMMON-5001"  # SAPI-controlled tools or services unreachable, or not initialized yet

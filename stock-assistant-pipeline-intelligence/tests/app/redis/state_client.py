@@ -49,6 +49,19 @@ async def incr_success(redis_mock):
     redis_mock.incr.assert_awaited_once_with("morning_brief:version_counter")
 
 
+async def mget_success(redis_mock):
+    redis_mock.mget = AsyncMock(return_value=["7", None])
+
+    values = await RedisStateClient(redis_mock).mget(
+        ["morning_brief:current_version", "morning_brief:last_updated"]
+    )
+
+    assert values == ["7", None]
+    redis_mock.mget.assert_awaited_once_with(
+        ["morning_brief:current_version", "morning_brief:last_updated"]
+    )
+
+
 async def hgetall_success(redis_mock):
     redis_mock.hgetall = AsyncMock(return_value={"event_id": "e1"})
 

@@ -83,6 +83,7 @@ def load_config_defaults():
     assert config.score_cache.recency_decay_lambda == 0.1
     assert config.score_cache.retention_days == 90
     assert config.score_cache.full_fetch_page_size == 1000
+    assert config.score_cache.top_k_default == 20
 
 
 def load_config_overrides(monkeypatch):
@@ -91,6 +92,7 @@ def load_config_overrides(monkeypatch):
     monkeypatch.setenv("RECENCY_DECAY_LAMBDA", "0.25")
     monkeypatch.setenv("CACHE_RETENTION_DAYS", "30")
     monkeypatch.setenv("CACHE_FULL_FETCH_PAGE_SIZE", "50")
+    monkeypatch.setenv("TOP_K_DEFAULT", "10")
     monkeypatch.setenv("DB_CLOSE_TIMEOUT_S", "3")
     monkeypatch.setenv("DB_WRITE_MAX_RETRY", "5")
     monkeypatch.setenv("DB_RETRY_BASE_WAIT_MS", "50")
@@ -185,6 +187,7 @@ def load_config_overrides(monkeypatch):
     assert config.score_cache.recency_decay_lambda == 0.25
     assert config.score_cache.retention_days == 30
     assert config.score_cache.full_fetch_page_size == 50
+    assert config.score_cache.top_k_default == 10
 
 
 @pytest.mark.parametrize("missing", list(REQUIRED_ENV))

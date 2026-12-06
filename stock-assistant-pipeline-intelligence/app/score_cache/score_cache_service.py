@@ -3,6 +3,7 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from app.config import ScoreCacheConfig
@@ -23,8 +24,8 @@ class ScoreCacheEventDetail:
     event_type_secondary: list[EventTypeEnum]
     source_count: int
     source_list: list[EntitySource]
-    summary_short: str | None
-    summary_full: str | None
+    summary_short: str
+    summary_full: str
     key_numbers: list[str]
     aggregation_updated_at: datetime  # internal: input to recompute recency
 
@@ -47,6 +48,26 @@ class ScoreCacheEventDetail:
             "aggregation_updated_at": self.aggregation_updated_at.isoformat(),
         }
 
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "ScoreCacheEventDetail":
+        """Return the detail from values in the form to_dict() returns."""
+        return cls(
+            event_type_secondary=[EventTypeEnum(value) for value in values["event_type_secondary"]],
+            source_count=values["source_count"],
+            source_list=[
+                EntitySource(
+                    source_name=source["source_name"],
+                    url=source["url"],
+                    published_at=datetime.fromisoformat(source["published_at"]),
+                )
+                for source in values["source_list"]
+            ],
+            summary_short=values["summary_short"],
+            summary_full=values["summary_full"],
+            key_numbers=values["key_numbers"],
+            aggregation_updated_at=datetime.fromisoformat(values["aggregation_updated_at"]),
+        )
+
 
 @dataclass
 class ScoreCacheLLMScoreDetail:
@@ -61,6 +82,15 @@ class ScoreCacheLLMScoreDetail:
             "score_version": self.score_version,
             "scored_at": self.scored_at.isoformat(),
         }
+
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "ScoreCacheLLMScoreDetail":
+        """Return the detail from values in the form to_dict() returns."""
+        return cls(
+            adjustment_reason=values["adjustment_reason"],
+            score_version=values["score_version"],
+            scored_at=datetime.fromisoformat(values["scored_at"]),
+        )
 
 
 @dataclass
@@ -82,6 +112,18 @@ class ScoreCacheScoreDetail:
             "stored_base_rule_score": self.stored_base_rule_score,
             "direction": self.direction,
         }
+
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "ScoreCacheScoreDetail":
+        """Return the detail from values in the form to_dict() returns."""
+        return cls(
+            stock_impact_score=values["stock_impact_score"],
+            llm_fallback=values["llm_fallback"],
+            rule_score_detail=RuleScore(**values["rule_score_detail"]),
+            llm_score_detail=ScoreCacheLLMScoreDetail.from_dict(values["llm_score_detail"]),
+            stored_base_rule_score=values["stored_base_rule_score"],
+            direction=values["direction"],
+        )
 
 
 @dataclass
@@ -115,6 +157,22 @@ class ScoreCacheRecord:
             "score": self.score.to_dict(),
         }
 
+    @classmethod
+    def from_dict(cls, values: dict[str, Any]) -> "ScoreCacheRecord":
+        """Return the record from values in the form to_dict() returns."""
+        return cls(
+            event_id=UUID(values["event_id"]),
+            exchange=values["exchange"],
+            stock_code=values["stock_code"],
+            event_type_primary=EventTypeEnum(values["event_type_primary"]),
+            abs_final_score=values["abs_final_score"],
+            base_rule_score=values["base_rule_score"],
+            first_seen_at=datetime.fromisoformat(values["first_seen_at"]),
+            last_seen_at=datetime.fromisoformat(values["last_seen_at"]),
+            event=ScoreCacheEventDetail.from_dict(values["event"]),
+            score=ScoreCacheScoreDetail.from_dict(values["score"]),
+        )
+
 
 @dataclass
 class ScoreCacheCandidate:
@@ -128,7 +186,9 @@ def _to_cache_record(event: Event, score: EventScore, recency: RecencyScore) -> 
     # Set on every stored Event.
     assert event.source_list is not None and event.source_count is not None
     assert event.aggregation_updated_at is not None
-    brief = event.brief_summary.output if event.brief_summary is not None else None
+    # Scoring stores an Event's brief summary before its score.
+    assert event.brief_summary is not None
+    brief = event.brief_summary.output
     return ScoreCacheRecord(
         event_id=event.event_id,
         exchange=event.exchange,
@@ -142,9 +202,9 @@ def _to_cache_record(event: Event, score: EventScore, recency: RecencyScore) -> 
             event_type_secondary=event.event_type_secondary or [],
             source_count=event.source_count,
             source_list=event.source_list,
-            summary_short=brief.summary_short if brief is not None else None,
-            summary_full=brief.summary_full if brief is not None else None,
-            key_numbers=brief.key_numbers if brief is not None else [],
+            summary_short=brief.summary_short,
+            summary_full=brief.summary_full,
+            key_numbers=brief.key_numbers,
             aggregation_updated_at=event.aggregation_updated_at,
         ),
         score=ScoreCacheScoreDetail(
