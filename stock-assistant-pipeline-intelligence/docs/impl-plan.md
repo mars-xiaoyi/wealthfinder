@@ -773,14 +773,14 @@ This document does not introduce new design — every ticket below implements so
 - `app/persistent/score_cache_store.py`: `ScoreCachePointer`, `get_current_pointer()`, `read_cache_version()`, and the Redis-error translation (`_read()`, and in `get_current_pointer()`) (§10.4).
 - `app/score_cache/score_cache_service.py`: `from_dict()` on `ScoreCacheRecord` and its nested types (§14.1).
 - `app/api/schemas.py`: `SourceListEntry`, `EventDetail`, `RuleScoreDetail`, `LLMScoreDetail`, `ScoreDetail`, `ScoredEventRecord`, `MorningBriefResponse` (§3.5).
-- `app/common/errors.py`: `MorningBriefCacheUnavailableError` (`SAPI-5001`), and the `COMMON-4000`/`COMMON-4001`/`COMMON-5000` codes the exception handlers return (§15.1, §15.4).
-- `app/main.py`: exception handlers for `RequestValidationError` (400, `COMMON-4000`/`4001`), `MorningBriefCacheUnavailableError` (503) and the general `Exception` catch-all (500 `COMMON-5000`) (§15.1).
+- `app/common/error_codes.py`: the `COMMON-4000`/`COMMON-4001` codes the exception handlers return (§15.1); no version built is a plain `ServiceUnavailableError` (§15.4).
+- `app/api/error_handlers.py`: the `RequestValidationError` handler (400, `COMMON-4000`/`4001`) (§15.1).
 - `app/api/routes/morning_brief.py`: `get_morning_brief()` (§15.3), reading and parsing the current version through `ScoreCacheStore`.
 **Acceptance criteria** (per impl.md §10.4, §15.3, api.md §3.3):
 - The same cache version always returns the same Events in the same order and with the same scores — the route reads, it never recomputes recency.
 - Watchlist Events first, then the backfill of the best non-watchlist Events up to `k` — each group in the version's stored order, and the response keeps that order rather than re-sorting it as one list.
-- `k` omitted → `TOP_K_DEFAULT`; `k` outside 1–50 or `stocks` empty → 400 `COMMON-4001`; malformed request → 400 `COMMON-4000`.
-- No version ever built → 503 `SAPI-5001`; a built cache with no matches → 200 with `events: []` and non-null `cache_version`/`last_updated`.
+- `k` omitted → `TOP_K_DEFAULT`; `k` outside 1–50, no `stocks` or a stock not a 5-digit code → 400 `COMMON-4001`; malformed request → 400 `COMMON-4000`.
+- No version ever built → 503 `COMMON-5001`; a built cache with no matches → 200 with `events: []` and non-null `cache_version`/`last_updated`.
 - A build replacing the version between the pointer read and the data read is retried (up to 3 pointer reads), never served as an empty brief; `cache_version`/`last_updated` always belong to the version actually served.
 - `get_current_pointer()` returns the version and its `last_updated` from one `MGET` — never a version paired with another build's timestamp.
 - Redis unreachable (connection or timeout, on any read) → 503 `COMMON-5001`, never a raw `redis` exception; an unanticipated error → 500 `COMMON-5000`.

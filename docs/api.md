@@ -455,15 +455,14 @@ Returns a ranked list of scored Entity-Event Pairs for the Morning Brief. The se
 }
 ```
 
-"Pipeline not yet run" (no successful cache build has ever completed) is a `SAPI-5001` `503`, not a `200` — `cache_version`/`last_updated` are never null on a `200` response.
+"Pipeline not yet run" (no successful cache build has ever completed) is a `COMMON-5001` `503`, not a `200` — `cache_version`/`last_updated` are never null on a `200` response.
 
 **Error codes:**
 
 | Error Code | HTTP Status | Trigger |
 |---|---|---|
 | `COMMON-4001` | 400 | Validation failed: `stocks` missing, or an item not a 5-digit code; `k` out of range |
-| `SAPI-5001` | 503 | Morning Brief cache unavailable — no successful cache build has ever completed |
-| `COMMON-5001` | 503 | Redis unavailable |
+| `COMMON-5001` | 503 | Redis unavailable, or no successful cache build has ever completed |
 | `COMMON-6000` | 500 | The stored cache version could not be parsed |
 
 ---
@@ -616,9 +615,7 @@ No service-specific error codes defined in MVP.
 
 ### SAPI Error Codes
 
-| Error Code | HTTP Status | Description |
-|---|---|---|
-| `SAPI-5001` | 503 | Morning Brief cache unavailable — pipeline has not completed a successful run |
+No service-specific error codes defined in MVP.
 
 ### ADMIN Error Codes
 

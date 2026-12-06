@@ -5306,7 +5306,7 @@ The endpoint is a second caller of `build_new_version()` alongside `ScoreCacheCo
 | `RedisStateClient` unreachable | Any read or write inside `build_new_version()` raises; caught by `_consumer_loop()` (§14.2): log warning `cache_build_failed`, do not ACK, retried via the inline reclaim |
 | Atomic pipeline failure | `write_cache_version()`'s `MULTI/EXEC` (§10.4) raises with nothing written — no in-place retry; caught the same way, batch unACKed and retried via the inline reclaim |
 | Orphan cleanup failure | `ScoreCacheService.orphan_cleanup_loop()` (§14.6) logs warning; retry next interval — its own concern, unrelated to `build_new_version()`'s error handling above |
-| Initial cache build failure (startup) | `ScoreCacheService.build_initial_version()` raises; caught in `main.py`'s lifespan (§16), not here — logs CRITICAL, startup continues, `current_version` stays unbuilt. The first batch's `build_new_version()` (§14.1 step 1) sees no version and does the full build instead, so every Event inside the retention window is recovered once the DB is back; until then `GET /v1/morning-brief` returns `SAPI-5001` |
+| Initial cache build failure (startup) | `ScoreCacheService.build_initial_version()` raises; caught in `main.py`'s lifespan (§16), not here — logs CRITICAL, startup continues, `current_version` stays unbuilt. The first batch's `build_new_version()` (§14.1 step 1) sees no version and does the full build instead, so every Event inside the retention window is recovered once the DB is back; until then `GET /v1/morning-brief` returns 503 `COMMON-5001` (§15.4) |
 | `RedisStreamClient` unreachable | Per §6.1 |
 
 ---
@@ -5348,7 +5348,6 @@ UNIQUE_CONSTRAINT_VIOLATED = "COMMON-8001" # Write violated a unique constraint
 MALFORMED_REQUEST = "COMMON-4000"          # Request body is not valid JSON
 VALIDATION_FAILED = "COMMON-4001"          # Request fields failed validation
 NOT_FOUND = "COMMON-4004"                  # Requested resource does not exist
-CACHE_UNAVAILABLE = "SAPI-5001"            # Morning Brief cache has no current version
 ```
 
 #### `app/common/error_categories.py` — Error Categories
@@ -5487,8 +5486,8 @@ status = healthy   (HTTP 200) otherwise
 Purpose : Serve the current Morning Brief cache, filtered/ranked per stocks
           and k (system-design.md §7.3, api.md §3.3).
 Errors  : HTTP 400 COMMON-4001 on validation (no stocks, a stock not a 5-digit code, k out of [1,50])
-          HTTP 503 SAPI-5001 if no cache version has ever been built successfully
-          HTTP 503 COMMON-5001 if Redis is unreachable, or the version is replaced on every read
+          HTTP 503 COMMON-5001 if no cache version has ever been built successfully, Redis is
+          unreachable, or the version is replaced on every read
           HTTP 500 COMMON-6000 if the stored version isn't in the form the build writes
 ```
 
@@ -5510,11 +5509,10 @@ async def get_morning_brief(stocks: str, k: int | None = None) -> MorningBriefRe
         pointer = await score_cache_store.get_current_pointer()   # §10.4 — version + last_updated, one MGET
         if pointer is None:
             # No cache version has ever been built (system-design.md §7.4, api.md §3.3) —
-            # SAPI-5001, HTTP 503. Distinct from a built cache that just has no
+            # COMMON-5001, HTTP 503. Distinct from a built cache that just has no
             # events matching this query, which is a plain 200 with an empty
             # events array (see the note below).
             raise ServiceUnavailableError("no cache version has been built", category=ErrorCategory.SCORE_CACHE,
-                                          error_code=error_codes.CACHE_UNAVAILABLE,
                                           log_level=logging.WARNING)   # §15.4
         cached = await score_cache_reader.get_records(pointer.version)   # §14.8 — parsed at most once per version
         if cached is not None:
@@ -5542,11 +5540,11 @@ async def get_morning_brief(stocks: str, k: int | None = None) -> MorningBriefRe
     })
 ```
 
-> **`SAPI-5001` vs. the empty-cache response.** `pointer is None` (no cache version has ever been built) is the sole `SAPI-5001` trigger; a built cache with zero matching Events after `NOISE_FILTER_THRESHOLD` filtering is a plain `200` with a non-null `cache_version`/`last_updated` and an empty `events` array — `cache_version`/`last_updated` are never null on a `200` response. system-design.md §7.4 and `docs/api.md` §3.3 match this.
+> **Never built vs. the empty-cache response.** `pointer is None` (no cache version has ever been built) is a 503; a built cache with zero matching Events after `NOISE_FILTER_THRESHOLD` filtering is a plain `200` with a non-null `cache_version`/`last_updated` and an empty `events` array — `cache_version`/`last_updated` are never null on a `200` response. system-design.md §7.4 and `docs/api.md` §3.3 match this.
 
-### 15.4 `SAPI-5001` — no cache version built
+### 15.4 No cache version built
 
-No error class of its own: the route raises `ServiceUnavailableError` (503) with `error_code=CACHE_UNAVAILABLE` (`SAPI-5001`), so a caller can tell "never built" from an unreachable Redis (`COMMON-5001`). It's logged at `WARNING`: the next successful build clears it, no code or config change.
+No error class or code of its own: the route raises a plain `ServiceUnavailableError` (503 `COMMON-5001`, category `SCORE_CACHE`). It's logged at `WARNING`: the next successful build clears it, no code or config change.
 
 ### 15.5 `app/api/routes/hk_stock_list_sync.py` — `POST /v1/admin/hk-stock-list-sync`
 

@@ -675,7 +675,7 @@ Two-step selection against the current cache version, in the order that version 
 
 > All timestamps in response are UTC. `last_updated` reflects `morning_brief:last_updated` — the time of the last successful cache build.
 
-Three distinct outcomes, all sharing the same envelope (`cache_version`, `last_updated`, `events`) except the last: a normal match (`200`, `events` populated); a built cache with nothing matching the filter (`200`, `events: []` — once a cache version has ever been built, `cache_version`/`last_updated` are always non-null, even for an empty result); and no successful build having ever completed (`503`, `SAPI-5001`) — this, not a `200` with `cache_version: null`, is the "pipeline hasn't run yet" case. Exact response bodies: implementation.md §3.5, `docs/api.md`.
+Three distinct outcomes, all sharing the same envelope (`cache_version`, `last_updated`, `events`) except the last: a normal match (`200`, `events` populated); a built cache with nothing matching the filter (`200`, `events: []` — once a cache version has ever been built, `cache_version`/`last_updated` are always non-null, even for an empty result); and no successful build having ever completed (`503`, `COMMON-5001`) — this, not a `200` with `cache_version: null`, is the "pipeline hasn't run yet" case. Exact response bodies: implementation.md §3.5, `docs/api.md`.
 
 > Specific `error_code` values are defined per error scenario. Detailed error information is logged server-side only.
 
