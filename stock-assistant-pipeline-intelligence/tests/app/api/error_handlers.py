@@ -2,6 +2,7 @@ import json
 
 import pytest
 from fastapi import Request
+from fastapi.exceptions import RequestValidationError
 
 from app.api import error_handlers
 from app.common import error_codes
@@ -53,6 +54,45 @@ async def sapi_error_handler_maps_error(exc, status_code, error_code):
     assert response.status_code == status_code
     body = json.loads(bytes(response.body))
     assert body["error_code"] == error_code
+    assert body["detail"] == {}
+
+
+async def request_validation_error_handler_validation_failed():
+    """Each invalid field is listed by its name, without where its value came from."""
+    exc = RequestValidationError(
+        [
+            {"type": "missing", "loc": ("query", "stocks"), "msg": "Field required"},
+            {
+                "type": "less_than_equal",
+                "loc": ("query", "k"),
+                "msg": "Input should be less than or equal to 50",
+            },
+        ]
+    )
+
+    response = await error_handlers.request_validation_error_handler(_request(), exc)
+
+    assert response.status_code == 400
+    body = json.loads(bytes(response.body))
+    assert body["error_code"] == "COMMON-4001"
+    assert body["detail"] == {
+        "errors": [
+            {"field": "stocks", "issue": "Field required"},
+            {"field": "k", "issue": "Input should be less than or equal to 50"},
+        ]
+    }
+
+
+async def request_validation_error_handler_malformed_request():
+    exc = RequestValidationError(
+        [{"type": "json_invalid", "loc": ("body", 1), "msg": "JSON decode error"}]
+    )
+
+    response = await error_handlers.request_validation_error_handler(_request(), exc)
+
+    assert response.status_code == 400
+    body = json.loads(bytes(response.body))
+    assert body["error_code"] == "COMMON-4000"
     assert body["detail"] == {}
 
 

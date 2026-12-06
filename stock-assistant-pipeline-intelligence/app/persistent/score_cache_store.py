@@ -1,9 +1,11 @@
+from dataclasses import dataclass
 from datetime import datetime
 
 import redis.asyncio.client
 
 from app.common.error_categories import ErrorCategory
 from app.common.errors import ServiceUnavailableError
+from app.redis.errors import REDIS_UNREACHABLE
 from app.redis.state_client import get_redis_state_client
 
 _VERSION_COUNTER_KEY = "morning_brief:version_counter"
@@ -15,6 +17,14 @@ def _get_version_key(version: int) -> str:
     return f"morning_brief:v{version}"
 
 
+@dataclass(frozen=True)
+class ScoreCachePointer:
+    """The current cache version and the time it was built, read together."""
+
+    version: int
+    last_updated: datetime
+
+
 class ScoreCacheStore:
     """Holds the versions of the Morning Brief cache in Redis, and which one is current."""
 
@@ -23,8 +33,32 @@ class ScoreCacheStore:
 
     async def get_current_version(self) -> int | None:
         """Return the current cache version, or None if no version has been built."""
-        raw = await self._state_client.get(_CURRENT_VERSION_KEY)
+        raw = await self._read(_CURRENT_VERSION_KEY)
         return int(raw) if raw is not None else None
+
+    async def get_current_pointer(self) -> ScoreCachePointer | None:
+        """
+        Return the current cache version with the time it was built, or None if no version
+        has been built.
+        Error raised when Redis is unreachable.
+        """
+        try:
+            version_raw, updated_raw = await self._state_client.mget(
+                [_CURRENT_VERSION_KEY, _LAST_UPDATED_KEY]
+            )
+        except REDIS_UNREACHABLE as exc:
+            raise ServiceUnavailableError(
+                f"Redis state connection error: {exc!r}", category=ErrorCategory.REDIS
+            ) from exc
+        if version_raw is None:
+            return None
+        # Written in the same transaction as the version.
+        assert updated_raw is not None
+        return ScoreCachePointer(int(version_raw), datetime.fromisoformat(updated_raw))
+
+    async def read_cache_version(self, version: int) -> str | None:
+        """Return the version's records as stored JSON, or None if the version doesn't exist."""
+        return await self._read(_get_version_key(version))
 
     async def incr_version_counter(self) -> int:
         """Return a version number never handed out before."""
@@ -46,6 +80,18 @@ class ScoreCacheStore:
             pipe.set(_LAST_UPDATED_KEY, updated_at.isoformat())
 
         await self._state_client.multi_exec(queue_write)
+
+    async def _read(self, key: str) -> str | None:
+        """
+        Return the value at key, or None if the key does not exist.
+        Error raised when Redis is unreachable.
+        """
+        try:
+            return await self._state_client.get(key)
+        except REDIS_UNREACHABLE as exc:
+            raise ServiceUnavailableError(
+                f"Redis state connection error: {exc!r}", category=ErrorCategory.REDIS
+            ) from exc
 
 
 _score_cache_store: ScoreCacheStore | None = None
