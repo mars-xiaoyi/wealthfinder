@@ -1,11 +1,13 @@
 import json
 from datetime import UTC, datetime, timedelta
 from unittest import mock
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
 
+from app.common.error_categories import ErrorCategory
+from app.common.errors import ServiceUnavailableError
 from app.config import ScoreCacheConfig
 from app.models.entity_event import EventTypeEnum
 from app.models.event import BriefSummary, EntitySource, Event
@@ -17,14 +19,10 @@ from app.persistent import score_cache_store as score_cache_store_module
 from app.persistent.event_repository import EventRepository
 from app.persistent.event_score_repository import EventScoreRepository
 from app.persistent.score_cache_store import ScoreCacheStore
+from app.score_cache import score_cache_reader as score_cache_reader_module
 from app.score_cache import score_cache_service as score_cache_service_module
-from app.score_cache.score_cache_service import (
-    ScoreCacheEventDetail,
-    ScoreCacheLLMScoreDetail,
-    ScoreCacheRecord,
-    ScoreCacheScoreDetail,
-    ScoreCacheService,
-)
+from app.score_cache.score_cache_reader import ScoreCacheReader
+from app.score_cache.score_cache_service import ScoreCacheService
 
 CONFIG = ScoreCacheConfig(
     noise_filter_threshold=3.0,
@@ -199,7 +197,16 @@ def cache_store(monkeypatch):
     return store
 
 
-async def build_initial_version_success(event_repository, event_score_repository, cache_store):
+@pytest.fixture(autouse=True)
+def cache_reader(monkeypatch):
+    reader = MagicMock(spec=ScoreCacheReader)
+    monkeypatch.setattr(score_cache_reader_module, "_score_cache_reader", reader)
+    return reader
+
+
+async def build_initial_version_success(
+    event_repository, event_score_repository, cache_store, cache_reader
+):
     """Every scored Event at or above the threshold, by its stored score, ranked by its display
     score; the Events are read a page at a time."""
     event_score_repository.fetch_scores.return_value = [
@@ -255,6 +262,10 @@ async def build_initial_version_success(event_repository, event_score_repository
         ),
     ]
     assert "騰訊業績超預期" in events_json
+    cache_reader.hold_written_version.assert_called_once()
+    held_version, held_records = cache_reader.hold_written_version.call_args.args
+    assert held_version == 1
+    assert [record.to_dict() for record in held_records] == json.loads(events_json)
 
 
 async def build_initial_version_retention_window(
@@ -290,7 +301,9 @@ async def build_initial_version_retention_window(
     ]
 
 
-async def build_initial_version_no_scores(event_repository, event_score_repository, cache_store):
+async def build_initial_version_no_scores(
+    event_repository, event_score_repository, cache_store, cache_reader
+):
     """No scored Event still builds a version, an empty one."""
     event_score_repository.fetch_scores.return_value = []
 
@@ -300,10 +313,24 @@ async def build_initial_version_no_scores(event_repository, event_score_reposito
     cache_store.write_cache_version.assert_awaited_once()
     version, events_json, _updated_at, old_version = cache_store.write_cache_version.await_args.args
     assert (version, events_json, old_version) == (1, "[]", None)
+    cache_reader.hold_written_version.assert_called_once_with(1, [])
+
+
+async def build_initial_version_write_failed(event_score_repository, cache_store, cache_reader):
+    """A version that failed to be written is never handed to the reader."""
+    event_score_repository.fetch_scores.return_value = []
+    cache_store.write_cache_version.side_effect = ServiceUnavailableError(
+        "Redis state connection error", category=ErrorCategory.REDIS
+    )
+
+    with pytest.raises(ServiceUnavailableError):
+        await ScoreCacheService(CONFIG).build_initial_version()
+
+    cache_reader.hold_written_version.assert_not_called()
 
 
 async def build_initial_version_existing_version(
-    event_repository, event_score_repository, cache_store
+    event_repository, event_score_repository, cache_store, cache_reader
 ):
     """A version that survived a restart is kept."""
     cache_store.get_current_version.return_value = 3
@@ -314,46 +341,7 @@ async def build_initial_version_existing_version(
     event_repository.fetch_events.assert_not_awaited()
     cache_store.incr_version_counter.assert_not_awaited()
     cache_store.write_cache_version.assert_not_awaited()
-
-
-def score_cache_record_from_dict_success():
-    """A record read back from its stored JSON equals the record written."""
-    record = ScoreCacheRecord(
-        event_id=E1,
-        exchange="HKEX",
-        stock_code="00700",
-        event_type_primary=EventTypeEnum.EARNINGS,
-        abs_final_score=6.2,
-        base_rule_score=-5.1,
-        first_seen_at=FIRST_SEEN_AT,
-        last_seen_at=LAST_SEEN_AT,
-        event=ScoreCacheEventDetail(
-            event_type_secondary=[EventTypeEnum.DIVIDEND, EventTypeEnum.BUYBACK],
-            source_count=2,
-            source_list=[
-                EntitySource("HKEX", "https://example.com/1", FIRST_SEEN_AT),
-                EntitySource("MINGPAO", "https://example.com/2", LAST_SEEN_AT),
-            ],
-            summary_short="騰訊業績超預期",
-            summary_full="騰訊季度收入按年增長，盈利勝預期。",  # noqa: RUF001
-            key_numbers=["收入增長 12%"],
-            aggregation_updated_at=AGGREGATION_UPDATED_AT,
-        ),
-        score=ScoreCacheScoreDetail(
-            stock_impact_score=-3.5,
-            llm_fallback=True,
-            rule_score_detail=RULE_SCORE,
-            llm_score_detail=ScoreCacheLLMScoreDetail(
-                adjustment_reason="業績勝預期", score_version="v1.2.0", scored_at=SCORED_AT
-            ),
-            stored_base_rule_score=7.3,
-            direction=-1,
-        ),
-    )
-
-    stored = json.loads(json.dumps(record.to_dict(), ensure_ascii=False))
-
-    assert ScoreCacheRecord.from_dict(stored) == record
+    cache_reader.hold_written_version.assert_not_called()
 
 
 def create_score_cache_service_success():

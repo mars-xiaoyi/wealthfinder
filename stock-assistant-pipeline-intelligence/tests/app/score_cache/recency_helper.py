@@ -5,14 +5,14 @@ import pytest
 
 from app.models.entity_event import EventTypeEnum
 from app.models.event_score import RuleScore
-from app.score_cache import recency_helper
-from app.score_cache.recency_helper import RecencyScore
-from app.score_cache.score_cache_service import (
+from app.models.score_cache_record import (
     ScoreCacheEventDetail,
     ScoreCacheLLMScoreDetail,
     ScoreCacheRecord,
     ScoreCacheScoreDetail,
 )
+from app.score_cache import recency_helper
+from app.score_cache.recency_helper import RecencyScore
 
 SEEN_AT = datetime(2026, 9, 8, 1, 0, tzinfo=UTC)
 
