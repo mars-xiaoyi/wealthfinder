@@ -165,7 +165,7 @@ sapi/
 │   ├── persistent/
 │   │   ├── entity_event_repository.py   # EntityEventRepository: persist_entities(), fetch_entity_event() — entity_events reads/writes
 │   │   ├── event_repository.py          # EventRepository: persist_events(), fetch_event(), fetch_events(), fetch_aggregation_updated_at(), update_brief_summary() — events/event_entity_map reads/writes
-│   │   ├── event_score_repository.py    # EventScoreRepository: persist_score_if_not_stale(), fetch_scores() — event_scores reads/writes
+│   │   ├── event_score_repository.py    # EventScoreRepository: persist_score_if_not_stale(), fetch_scores_by_ids(), fetch_scores() — event_scores reads/writes
 │   │   └── score_cache_store.py         # ScoreCacheStore: morning_brief:* key ownership — version counter, versioned SET/DEL, orphan scan (§10.4)
 │   ├── models/
 │   │   ├── versioned_metadata.py        # VersionedMetadata[T] (no serialization method — each write site builds its own dict) — shared by entity_event.py/event.py/event_score.py
@@ -582,7 +582,7 @@ class ScoringConfig:
 ```python
 @dataclass
 class ScoreCacheConfig:
-    batch_timeout_ms: int                    # env: CACHE_BATCH_TIMEOUT_MS
+    batch_timeout_ms: int                    # env: CACHE_BATCH_TIMEOUT_MS (default 5000)
     max_retry: int                           # env: CACHE_MAX_RETRY
     noise_filter_threshold: float            # env: NOISE_FILTER_THRESHOLD
     orphan_cleanup_interval_s: int           # env: CACHE_ORPHAN_CLEANUP_INTERVAL_S
@@ -3086,7 +3086,7 @@ async def fetch_event(self, event_id: UUID) -> Optional[Event]:
 
 #### Method: `fetch_events(event_ids: list[UUID]) -> list[Event]`
 
-`ScoreCacheService.build_new_version()`'s (§14.1) batch read of the `Event` half of each candidate, kept separate from `EventScoreRepository.fetch_scores()` (§10.3) so each repository stays inside its own table (rule 9). It fetches exactly the `event_id`s given; there is deliberately no full-scan mode.
+`ScoreCacheService.build_new_version()`'s (§14.1) batch read of the `Event` half of each candidate, kept separate from `EventScoreRepository.fetch_scores_by_ids()` (§10.3) so each repository stays inside its own table (rule 9). It fetches exactly the `event_id`s given; there is deliberately no full-scan mode.
 
 ```python
 _SELECT_EVENTS_SQL = "SELECT * FROM events WHERE event_id = ANY($1)"
@@ -3311,25 +3311,32 @@ async def fetch_scored_aggregation_updated_at(self, event_id: UUID) -> Optional[
     return row["scored_aggregation_updated_at"] if row is not None else None
 ```
 
-#### Method: `fetch_scores(event_ids: Optional[list[UUID]] = None, page_size: int = 1000, aggregation_updated_since: Optional[datetime] = None) -> list[EventScore]`
+#### Method: `fetch_scores_by_ids(event_ids: list[UUID]) -> list[EventScore]`
 
-`ScoreCacheService`'s (§14.1) read of which Events have been scored: `event_ids=None` is the full fetch (only `_build_full()`): every score whose `scored_aggregation_updated_at` is at or after `aggregation_updated_since`, the retention cutoff `ScoreCacheService` computes (§14.4). A list is the incremental fetch (`build_new_version()`; `page_size` and `aggregation_updated_since` unused). Reads only `event_scores` (no join); `ScoreCacheService` fetches the `Event` rows via `EventRepository.fetch_events()` (§10.2). Reuses `_row_to_event_score()`.
-
-The full fetch is keyset-paginated on `event_id` (indexed via `uq_event_scores_event_id`, §17): `event_scores` grows over the service's lifetime, and keyset pagination costs the same on every page, unlike `OFFSET`. `ScoreCacheService` passes `self._config.full_fetch_page_size` (`CACHE_FULL_FETCH_PAGE_SIZE`, §4.1); the default is `1000`.
+`ScoreCacheService.build_new_version()`'s (§14.1) incremental fetch: the stored score of each given Event that has one, in no particular order. Reads only `event_scores` (no join); `ScoreCacheService` fetches the `Event` rows via `EventRepository.fetch_events()` (§10.2). Reuses `_row_to_event_score()`.
 
 ```python
 _SELECT_EVENT_SCORES_BY_IDS_SQL = "SELECT * FROM event_scores WHERE event_id = ANY($1)"
+
+async def fetch_scores_by_ids(self, event_ids: list[UUID]) -> list[EventScore]:
+    rows = await self._db.fetch_all(_SELECT_EVENT_SCORES_BY_IDS_SQL, event_ids)
+    return [_row_to_event_score(row) for row in rows]
+```
+
+#### Method: `fetch_scores(page_size: int, aggregation_updated_since: datetime) -> list[EventScore]`
+
+`ScoreCacheService._build_full()`'s (§14.1) full fetch: every score whose `scored_aggregation_updated_at` is at or after `aggregation_updated_since`, the retention cutoff `ScoreCacheService` computes (§14.4). Reads only `event_scores`, like `fetch_scores_by_ids()` above.
+
+Keyset-paginated on `event_id` (indexed via `uq_event_scores_event_id`, §17): `event_scores` grows over the service's lifetime, and keyset pagination costs the same on every page, unlike `OFFSET`. `ScoreCacheService` passes `self._config.full_fetch_page_size` (`CACHE_FULL_FETCH_PAGE_SIZE`, §4.1); the default is `1000`.
+
+```python
 _SELECT_EVENT_SCORES_PAGE_SQL = """
     SELECT * FROM event_scores
     WHERE scored_aggregation_updated_at >= $1 AND event_id > $2
     ORDER BY event_id LIMIT $3
 """
 
-async def fetch_scores(self, event_ids: Optional[list[UUID]] = None, page_size: int = 1000, aggregation_updated_since: Optional[datetime] = None) -> list[EventScore]:
-    if event_ids is not None:
-        rows = await self._db.fetch_all(_SELECT_EVENT_SCORES_BY_IDS_SQL, event_ids)
-        return [_row_to_event_score(row) for row in rows]
-
+async def fetch_scores(self, page_size: int, aggregation_updated_since: datetime) -> list[EventScore]:
     results = []
     last_id = UUID(int=0)   # smaller than any real UUID — the first page starts here
     while True:
@@ -4822,7 +4829,7 @@ def _translated_redis_errors() -> Iterator[None]:
 
 Split like the other layers (§11.1, §12.1, §13.1), along the batch boundary: `ScoreCacheService` is pure business logic: `build_initial_version()` (once, from `main.py`, §16), `build_new_version(event_ids)` (once per batch, and with an empty batch for the daily refresh, §14.9) and `orphan_cleanup_loop()`. `ScoreCacheConsumer` (§14.2) owns `stream:event_scored` consumption: the batching loop with inline reclaim, dead-letter routing and the batch ACK.
 
-The build pipeline (§14.3–§14.5) pairs each `Event` with its `EventScore` by `event_id`, from two repository reads (`fetch_events()`, `fetch_scores()`, §10.2/§10.3) rather than a join (rule 9): `events: dict[UUID, Event]` plus `scores: list[EventScore]`. `_build_candidate_records()` (§14.3) is the only place that needs both halves.
+The build pipeline (§14.3–§14.5) pairs each `Event` with its `EventScore` by `event_id`, from two repository reads (`fetch_events()`, `fetch_scores()`/`fetch_scores_by_ids()`, §10.2/§10.3) rather than a join (rule 9): `events: dict[UUID, Event]` plus `scores: list[EventScore]`. `_build_candidate_records()` (§14.3) is the only place that needs both halves.
 
 The cache's own record shape is typed: `ScoreCacheRecord`/`ScoreCacheEventDetail`/`ScoreCacheScoreDetail` mirror `ScoredEventRecord`/`EventDetail`/`ScoreDetail` (§3.5) plus three internal-only fields (§14.3), with `to_dict()`/`from_dict()` for the raw JSON in `write_cache_version()`/`read_cache_version()` (§14.5). They live in `app/models/score_cache_record.py`, since `ScoreCacheService`, `ScoreCacheReader` (§14.8), `recency_helper.py` (§14.3) and the route (§15.3) all pass them across module boundaries.
 
@@ -4946,16 +4953,17 @@ class ScoreCacheService:
         self._config = config
         self._build_lock = asyncio.Lock()   # every build runs under it — score-triggered or the daily refresh (§14.9)
 
-    async def _refresh_cached_records(self, current_version: int) -> dict[UUID, ScoreCacheRecord]:
+    async def _refresh_cached_records(self, current_version: int) -> Optional[dict[UUID, ScoreCacheRecord]]:
         """Recomputes recency for every Event already in the cache, with no DB read: parses the
         cache's JSON via ScoreCacheRecord.from_dict() and calls apply_recency() (§14.3) from the
         fixed, never-adjusted internal fields (aggregation_updated_at,
         score.stored_base_rule_score, score.direction) plus score.stock_impact_score.
         Recomputing from fixed values avoids compounding decay (§14.3). Returns
-        {event_id: record} for _incremental_merge() (§14.4) as `current`."""
+        {event_id: record} for _incremental_merge() (§14.4) as `current`, or None if the
+        version's key is missing."""
         raw = await self._score_cache_store.read_cache_version(current_version)
-        if raw is None:   # evicted/expired between get_current_version() and this read
-            return {}
+        if raw is None:   # no SAPI path deletes the current version: Redis lost the key
+            return None
         refreshed = {}
         for item in json.loads(raw):
             record = ScoreCacheRecord.from_dict(item)
@@ -4975,11 +4983,11 @@ class ScoreCacheService:
     async def _build_full(self) -> int:
         """A cache version from every scored Event — the only full DB fetch. Used by
         build_initial_version() at startup, and by build_new_version() when no version
-        exists yet (the startup build failed), so a DB that was down at boot still gets
+        exists yet (the startup build failed) or the current one's key is gone, so a DB that was down at boot still gets
         every Event inside the retention window into the cache on the first successful build.
         1. cutoff = the retention cutoff (§14.4); scores = await
-           self._event_score_repo.fetch_scores(page_size=self._config.full_fetch_page_size,
-           aggregation_updated_since=cutoff) (§10.3) — every score inside the retention
+           self._event_score_repo.fetch_scores(self._config.full_fetch_page_size, cutoff)
+           (§10.3) — every score inside the retention
            window, keyset-paginated.
         2. events = {} ; for each chunk of self._config.full_fetch_page_size ids in
            [s.event_id for s in scores]: events.update({e.event_id: e for e in await
@@ -5009,7 +5017,9 @@ class ScoreCacheService:
            scores (they're written before stream:event_scored is published, §13.1), so the
            cache starts from the whole retention window, not from this batch alone.
         2. current = await self._refresh_cached_records(current_version) — CPU only, no DB read.
-        3. scores = await self._event_score_repo.fetch_scores(event_ids) (§10.3) — this
+           None — the pointer names a version whose key is gone: await self._build_full()
+           and return, as in step 1, rather than building from this batch alone.
+        3. scores = await self._event_score_repo.fetch_scores_by_ids(event_ids) (§10.3) — this
            batch only.
         4. events = {e.event_id: e for e in await
            self._event_repo.fetch_events([s.event_id for s in scores])} (§10.2).
@@ -5303,7 +5313,7 @@ The endpoint is a second caller of `build_new_version()` alongside `ScoreCacheCo
 
 | Scenario | Implementation |
 |---|---|
-| DB read failure | `EventScoreRepository.fetch_scores()` (§10.3) or `EventRepository.fetch_events()` (§10.2) raises inside `ScoreCacheService.build_new_version()`; caught by `ScoreCacheConsumer._consumer_loop()` (§14.2): log warning `cache_build_failed`, do not ACK, continue |
+| DB read failure | `EventScoreRepository.fetch_scores_by_ids()`/`fetch_scores()` (§10.3) or `EventRepository.fetch_events()` (§10.2) raises inside `ScoreCacheService.build_new_version()`; caught by `ScoreCacheConsumer._consumer_loop()` (§14.2): log warning `cache_build_failed`, do not ACK, continue |
 | `RedisStateClient` unreachable | Any read or write inside `build_new_version()` raises; caught by `_consumer_loop()` (§14.2): log warning `cache_build_failed`, do not ACK, retried via the inline reclaim |
 | Atomic pipeline failure | `write_cache_version()`'s `MULTI/EXEC` (§10.4) raises with nothing written — no in-place retry; caught the same way, batch unACKed and retried via the inline reclaim |
 | Orphan cleanup failure | `ScoreCacheService.orphan_cleanup_loop()` (§14.6) logs warning; retry next interval — its own concern, unrelated to `build_new_version()`'s error handling above |

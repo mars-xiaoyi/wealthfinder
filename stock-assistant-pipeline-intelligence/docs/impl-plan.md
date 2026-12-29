@@ -740,7 +740,7 @@ This document does not introduce new design — every ticket below implements so
 - `app/config.py`: `ScoreCacheConfig.noise_filter_threshold`/`recency_decay_lambda`/`retention_days`/`full_fetch_page_size`.
 - `app/redis/state_client.py`: `get()`, `incr()` (§6.2) — `multi_exec()` already exists.
 - `app/persistent/score_cache_store.py`: `ScoreCacheStore` + `create_score_cache_store()`/`get_score_cache_store()` — the write side only: `get_current_version()`, `incr_version_counter()`, `write_cache_version()` (§10.4).
-- `app/persistent/event_score_repository.py`: `fetch_scores()` — the keyset-paginated full fetch only (`event_ids=None`), filtered to the retention window (§10.3); `alembic/versions/004_index_event_scores_scored_aggregation_updated_at.py`: the index for that filter (§17).
+- `app/persistent/event_score_repository.py`: `fetch_scores()` — the keyset-paginated full fetch, filtered to the retention window (§10.3); `alembic/versions/004_index_event_scores_scored_aggregation_updated_at.py`: the index for that filter (§17).
 - `app/persistent/event_repository.py`: `fetch_events()`, in chunks of `CACHE_FULL_FETCH_PAGE_SIZE` (§10.2).
 - `app/score_cache/recency_helper.py`: `apply_recency()`, `ranking_key()` (§14.3).
 - `app/score_cache/score_cache_service.py`: `ScoreCacheEventDetail`, `ScoreCacheLLMScoreDetail`, `ScoreCacheScoreDetail`, `ScoreCacheRecord` with `to_dict()` only; `ScoreCacheCandidate`, `_build_candidate_records()`, `_incremental_merge()`, `_drop_expired()`; `ScoreCacheService` + singleton — `build_initial_version()`, `_build_full()`, `_to_cache_record()`, `_write_new_version()` (UTF-8 JSON via `ensure_ascii=False`) (§14.1, §14.3, §14.4, §14.5).
@@ -818,7 +818,7 @@ This document does not introduce new design — every ticket below implements so
 **Depends on:** Cache: Parse Once with ScoreCacheReader (for `prime()`, and through it `read_cache_version()`/`from_dict()`); Scoring: Rule Score & Persist (for `stream:event_scored`)
 **Scope:** Consume `stream:event_scored` and build a new cache version per batch, incrementally (impl.md §14.1 `build_new_version()`, §14.2, §14.4; design.md §6.1, §6.2, §6.4).
 - `app/config.py`: `ScoreCacheConfig.batch_timeout_ms`/`consumer_name` — no batch-size setting (§14.2).
-- `app/persistent/event_score_repository.py`: `fetch_scores(event_ids)` — the by-id branch (§10.3).
+- `app/persistent/event_score_repository.py`: `fetch_scores_by_ids(event_ids)` (§10.3).
 - `app/score_cache/score_cache_service.py`: `build_new_version()` with step 1's fallback to `_build_full()` and `_drop_expired()` after the merge, `_refresh_cached_records()` (§14.1, §14.4).
 - `app/score_cache/score_cache_consumer.py`: `ScoreCacheConsumer` with a single serial loop — `read_from()` reading everything pending (no `COUNT`), coalesced until `CACHE_BATCH_TIMEOUT_MS` after the first message, `build_new_version()` in `try`/`except` (`cache_build_failed`), batch ACK; no reclaim yet (§14.2).
 - `app/main.py`: the consumer started as a plain Task in `layer_tasks`, after the startup build (§16).
