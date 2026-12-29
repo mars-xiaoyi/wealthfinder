@@ -1,8 +1,10 @@
 import asyncio
+import contextlib
 import copy
 import json
 import time
-from collections.abc import AsyncIterator
+import uuid
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -59,6 +61,40 @@ async def state_redis(infra: Infra) -> AsyncIterator[redis.asyncio.Redis]:
     )
     yield client
     await client.aclose()
+
+
+@pytest.fixture
+def monitor_state(
+    infra: Infra, state_redis: redis.asyncio.Redis
+) -> Callable[[], contextlib.AbstractAsyncContextManager[list[str]]]:
+    """Record every command the state Redis receives while the context is open."""
+
+    @contextlib.asynccontextmanager
+    async def monitor() -> AsyncIterator[list[str]]:
+        client = redis.asyncio.Redis.from_url(
+            f"redis://127.0.0.1:{infra.redis_state.port}/0", decode_responses=True
+        )
+        end_marker = f"monitor-end-{uuid.uuid4()}"
+        commands: list[str] = []
+        try:
+            async with client.monitor() as feed:
+
+                async def collect() -> None:
+                    async for entry in feed.listen():
+                        if entry["command"] == f"ECHO {end_marker}":
+                            return
+                        commands.append(entry["command"])
+
+                collector = asyncio.create_task(collect())
+                yield commands
+                # MONITOR output trails the commands; everything before the marker has arrived
+                # once the marker has.
+                await state_redis.echo(end_marker)
+                await asyncio.wait_for(collector, REQUEST_TIMEOUT_S)
+        finally:
+            await client.aclose()
+
+    return monitor
 
 
 async def _get(client: httpx.AsyncClient, query: str) -> httpx.Response:
@@ -257,3 +293,42 @@ async def get_morning_brief_state_redis_down_then_recovered(
     assert recovered.json() == before.json()
     assert stream_down.status_code == 200
     assert stream_down.json() == before.json()
+
+
+async def get_morning_brief_held_version_not_read(start_app, hkex_urls, cache_probe, monitor_state):
+    """The version the startup build wrote is served from memory: each request reads only the
+    pointer."""
+    hkex_urls(every=REFUSED_URL)
+    await cache_probe.seed(9.0, 7.5, 6.0)
+
+    async with start_app() as client, monitor_state() as commands:
+        responses = [await _get(client, "?stocks=00700") for _ in range(5)]
+
+    assert [response.status_code for response in responses] == [200] * 5
+    bodies = [response.json() for response in responses]
+    assert all(body == bodies[0] for body in bodies)
+    assert bodies[0]["cache_version"] == 1
+    assert len(bodies[0]["events"]) == 3
+    assert commands.count("GET morning_brief:v1") == 0
+    assert commands.count("MGET morning_brief:current_version morning_brief:last_updated") == 5
+
+
+async def get_morning_brief_version_read_once_after_restart(
+    start_app, hkex_urls, cache_probe, monitor_state
+):
+    """After a restart the existing version isn't held: it is read once, then served from
+    memory."""
+    hkex_urls(every=REFUSED_URL)
+    await cache_probe.seed(9.0, 7.5, 6.0)
+    async with start_app() as client:
+        before_restart = await _get(client, "?stocks=00700")
+
+    async with start_app() as client, monitor_state() as commands:
+        responses = [await _get(client, "?stocks=00700") for _ in range(5)]
+
+    assert await cache_probe.version_keys() == ["morning_brief:v1"]
+    assert before_restart.status_code == 200
+    assert [response.status_code for response in responses] == [200] * 5
+    assert all(response.json() == before_restart.json() for response in responses)
+    assert commands.count("GET morning_brief:v1") == 1
+    assert commands.count("MGET morning_brief:current_version morning_brief:last_updated") == 5

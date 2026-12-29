@@ -1,13 +1,9 @@
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
 
 from app.common.score_helper import compute_abs_final_score
-
-if TYPE_CHECKING:
-    # score_cache_service imports this module, so the record type is imported for typing only.
-    from app.score_cache.score_cache_service import ScoreCacheRecord
+from app.models.score_cache_record import ScoreCacheRecord
 
 
 @dataclass(frozen=True)
@@ -44,7 +40,7 @@ class ScoreSortKey:
     first_seen_at: datetime
 
 
-def ranking_key(record: "ScoreCacheRecord") -> ScoreSortKey:
+def ranking_key(record: ScoreCacheRecord) -> ScoreSortKey:
     """Return the record's Morning Brief sort key, to be sorted in descending order."""
     return ScoreSortKey(
         abs_final_score=record.abs_final_score,

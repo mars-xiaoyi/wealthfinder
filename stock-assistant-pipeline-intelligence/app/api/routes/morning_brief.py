@@ -1,4 +1,3 @@
-import json
 import logging
 from typing import Annotated
 
@@ -9,8 +8,9 @@ from app.api.schemas import ErrorResponse, MorningBriefResponse
 from app.common.error_categories import ErrorCategory
 from app.common.errors import ParseError, ServiceUnavailableError
 from app.config import get_config
+from app.models.score_cache_record import ScoreCacheRecord
 from app.persistent.score_cache_store import ScoreCachePointer, get_score_cache_store
-from app.score_cache.score_cache_service import ScoreCacheRecord
+from app.score_cache.score_cache_reader import get_score_cache_reader
 
 router = APIRouter()
 
@@ -42,6 +42,7 @@ async def get_morning_brief(
     """
     top_k = top_k if top_k is not None else get_config().score_cache.top_k_default
     score_cache_store = get_score_cache_store()
+    score_cache_reader = get_score_cache_reader()
     for _ in range(_MAX_POINTER_READS):
         pointer = await score_cache_store.get_current_pointer()
         if pointer is None:
@@ -51,8 +52,8 @@ async def get_morning_brief(
                 log_level=logging.WARNING,
             )
         # A build replacing the version deletes the one the pointer just gave.
-        raw = await score_cache_store.read_cache_version(pointer.version)
-        if raw is not None:
+        records = await score_cache_reader.get_records(pointer.version)
+        if records is not None:
             break
     else:
         raise ServiceUnavailableError(
@@ -61,7 +62,6 @@ async def get_morning_brief(
             log_level=logging.WARNING,
         )
 
-    records = _parse_records(pointer.version, raw)
     watchlist = set(stocks)
     selected = [record for record in records if record.stock_code in watchlist][:top_k]
     if len(selected) < top_k:
@@ -90,19 +90,5 @@ def _build_response(
     except ValidationError as exc:
         raise ParseError(
             f"cache version {pointer.version} has a record the response rejects: {exc!r}",
-            category=ErrorCategory.SCORE_CACHE,
-        ) from exc
-
-
-def _parse_records(version: int, raw: str) -> list[ScoreCacheRecord]:
-    """
-    Return the records stored as raw JSON.
-    Error raised when the stored version isn't in the form the build writes.
-    """
-    try:
-        return [ScoreCacheRecord.from_dict(values) for values in json.loads(raw)]
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise ParseError(
-            f"cache version {version} could not be parsed: {exc!r}",
             category=ErrorCategory.SCORE_CACHE,
         ) from exc

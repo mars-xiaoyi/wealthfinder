@@ -26,14 +26,16 @@ from app.common.errors import ParseError, ServiceUnavailableError
 from app.models.entity_event import EventTypeEnum
 from app.models.event import EntitySource
 from app.models.event_score import RuleScore
-from app.persistent import score_cache_store as score_cache_store_module
-from app.persistent.score_cache_store import ScoreCachePointer, ScoreCacheStore
-from app.score_cache.score_cache_service import (
+from app.models.score_cache_record import (
     ScoreCacheEventDetail,
     ScoreCacheLLMScoreDetail,
     ScoreCacheRecord,
     ScoreCacheScoreDetail,
 )
+from app.persistent import score_cache_store as score_cache_store_module
+from app.persistent.score_cache_store import ScoreCachePointer, ScoreCacheStore
+from app.score_cache import score_cache_reader as score_cache_reader_module
+from app.score_cache.score_cache_reader import ScoreCacheReader
 
 LAST_UPDATED = datetime(2026, 9, 8, 3, 0, 5, tzinfo=UTC)
 FIRST_SEEN_AT = datetime(2026, 9, 8, 1, 0, tzinfo=UTC)
@@ -158,6 +160,14 @@ def cache_store(monkeypatch):
     return store
 
 
+@pytest.fixture(autouse=True)
+def cache_reader(monkeypatch, cache_store):
+    """A ScoreCacheReader holding no version yet, reading through the cache store."""
+    reader = ScoreCacheReader()
+    monkeypatch.setattr(score_cache_reader_module, "_score_cache_reader", reader)
+    return reader
+
+
 @pytest.mark.parametrize(
     ("stocks", "k", "served"),
     [
@@ -231,28 +241,27 @@ async def get_morning_brief_never_built(cache_store):
     cache_store.read_cache_version.assert_not_awaited()
 
 
-@pytest.mark.parametrize(
-    ("stored", "cause"),
-    [
-        pytest.param("[{", json.JSONDecodeError, id="not_json"),
-        pytest.param('[{"event_id": "not-a-uuid"}]', ValueError, id="invalid_value"),
-        pytest.param(
-            '[{"event_id": "00000000-0000-0000-0000-00000000000a"}]', KeyError, id="missing_key"
-        ),
-        pytest.param("[1]", TypeError, id="not_a_record"),
-        pytest.param('[{"event_id": 5}]', AttributeError, id="wrong_type"),
-        pytest.param(_stored_record(source_count="many"), ValidationError, id="rejected_value"),
-    ],
-)
-async def get_morning_brief_unparsable_version(cache_store, stored, cause):
-    cache_store.read_cache_version.return_value = stored
+async def get_morning_brief_unparsable_record(cache_store):
+    """A stored record the response model rejects is a parse failure."""
+    cache_store.read_cache_version.return_value = _stored_record(source_count="many")
 
     with pytest.raises(ParseError) as exc_info:
         await morning_brief.get_morning_brief(["00700"], 5)
 
     assert exc_info.value.error_code == "COMMON-6000"
     assert exc_info.value.category is ErrorCategory.SCORE_CACHE
-    assert type(exc_info.value.__cause__) is cause
+    assert type(exc_info.value.__cause__) is ValidationError
+
+
+async def get_morning_brief_shared_records_unchanged(cache_reader):
+    """Serving requests leaves the version's shared records as the build wrote them."""
+    records = await cache_reader.get_records(7)
+    assert records is not None
+
+    await morning_brief.get_morning_brief(["00700"], 2)
+    await morning_brief.get_morning_brief(["09988"], 5)
+
+    assert records == [_cached_record(event_id) for event_id in (A, B, C, D, E)]
 
 
 async def _get(query: str) -> httpx.Response:

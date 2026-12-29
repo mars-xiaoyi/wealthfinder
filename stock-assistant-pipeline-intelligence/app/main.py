@@ -26,6 +26,7 @@ from app.persistent.event_score_repository import create_event_score_repository
 from app.persistent.score_cache_store import create_score_cache_store
 from app.redis.state_client import create_state_client
 from app.redis.stream_client import create_stream_client
+from app.score_cache.score_cache_reader import create_score_cache_reader
 from app.score_cache.score_cache_service import create_score_cache_service
 from app.scoring.scoring_consumer import ScoringConsumer
 from app.scoring.scoring_service import create_scoring_service
@@ -60,6 +61,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         create_event_score_repository()
         create_event_aggregation_store()
         create_score_cache_store()
+        create_score_cache_reader()
 
         # Eager, blocking HK Stock List load. Unlike the infra above, a failure must not abort
         # startup: refresh_hk_stock_list() leaves an empty fallback cache, and GET /v1/health

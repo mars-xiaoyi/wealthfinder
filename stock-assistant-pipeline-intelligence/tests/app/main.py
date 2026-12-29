@@ -150,6 +150,7 @@ def infra(monkeypatch):
     )
     worker_pool_cls = MagicMock(side_effect=[ENTITY_ANALYSIS_POOL, SCORING_POOL])
     create_score_cache_store = MagicMock()
+    create_score_cache_reader = MagicMock()
     score_cache_service = MagicMock()
     score_cache_service.build_initial_version = AsyncMock()
     create_score_cache_service = MagicMock(return_value=score_cache_service)
@@ -173,6 +174,7 @@ def infra(monkeypatch):
     calls.attach_mock(create_scoring_service, "create_scoring_service")
     calls.attach_mock(scoring_consumer_cls, "ScoringConsumer")
     calls.attach_mock(create_score_cache_store, "create_score_cache_store")
+    calls.attach_mock(create_score_cache_reader, "create_score_cache_reader")
     calls.attach_mock(create_score_cache_service, "create_score_cache_service")
     calls.attach_mock(score_cache_service.build_initial_version, "build_initial_cache_version")
     monkeypatch.setattr(main_module, "load_config", MagicMock(return_value=CONFIG))
@@ -196,6 +198,7 @@ def infra(monkeypatch):
     monkeypatch.setattr(main_module, "create_scoring_service", create_scoring_service)
     monkeypatch.setattr(main_module, "ScoringConsumer", scoring_consumer_cls)
     monkeypatch.setattr(main_module, "create_score_cache_store", create_score_cache_store)
+    monkeypatch.setattr(main_module, "create_score_cache_reader", create_score_cache_reader)
     monkeypatch.setattr(main_module, "create_score_cache_service", create_score_cache_service)
     return calls
 
@@ -217,6 +220,7 @@ STARTUP_CALLS = [
     "create_event_score_repository",
     "create_event_aggregation_store",
     "create_score_cache_store",
+    "create_score_cache_reader",
     "refresh_hk_stock_list",
     "WorkerPool",
     "create_entity_analysis_service",
@@ -281,6 +285,7 @@ async def lifespan(infra):
         infra.create_scoring_service.assert_called_once_with(CONFIG.scoring)
         infra.ScoringConsumer.assert_called_once_with(SCORING_POOL, CONFIG.scoring, CONFIG.redis)
         infra.create_score_cache_store.assert_called_once_with()
+        infra.create_score_cache_reader.assert_called_once_with()
         infra.create_score_cache_service.assert_called_once_with(CONFIG.score_cache)
         infra.build_initial_cache_version.assert_awaited_once_with()
 
