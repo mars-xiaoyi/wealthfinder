@@ -172,6 +172,7 @@ sapi/
 │   │   ├── entity_event.py              # EventTypeEnum/SentimentEnum (§3.1) + AnalysisOutcome (EntityAnalysisSkill's output schema, §8.2) + EntityEvent — the entity_events row itself: Skill-output hand-off, persist target, and read-back shape (§11.1, §12.1)
 │   │   ├── event.py                     # Event dataclass + BriefSummary (BriefSummarySkill's output type, reused directly)
 │   │   ├── event_score.py               # EventScore dataclass + RuleScore (compute_rule_score()'s own return type, reused directly) + LLMScore (Skill's own output type, reused directly)
+│   │   ├── score_cache_record.py        # ScoreCacheRecord + its detail types — one Event in the Morning Brief cache (§14.1)
 │   │   └── event_entity_map.py          # EventEntityMap dataclass
 │   ├── common/
 │   │   ├── error_codes.py               # Every error code string, as commented constants (§15.1)
@@ -4823,7 +4824,7 @@ Split like the other layers (§11.1, §12.1, §13.1), along the batch boundary: 
 
 The build pipeline (§14.3–§14.5) pairs each `Event` with its `EventScore` by `event_id`, from two repository reads (`fetch_events()`, `fetch_scores()`, §10.2/§10.3) rather than a join (rule 9): `events: dict[UUID, Event]` plus `scores: list[EventScore]`. `_build_candidate_records()` (§14.3) is the only place that needs both halves.
 
-The cache's own record shape is typed: `ScoreCacheRecord`/`ScoreCacheEventDetail`/`ScoreCacheScoreDetail` mirror `ScoredEventRecord`/`EventDetail`/`ScoreDetail` (§3.5) plus three internal-only fields (§14.3), with `to_dict()`/`from_dict()` for the raw JSON in `write_cache_version()`/`read_cache_version()` (§14.5). They are local to `app/score_cache/score_cache_service.py`, like `GroupKey` (§12.3): a Redis-cache shape, not a DB row.
+The cache's own record shape is typed: `ScoreCacheRecord`/`ScoreCacheEventDetail`/`ScoreCacheScoreDetail` mirror `ScoredEventRecord`/`EventDetail`/`ScoreDetail` (§3.5) plus three internal-only fields (§14.3), with `to_dict()`/`from_dict()` for the raw JSON in `write_cache_version()`/`read_cache_version()` (§14.5). They live in `app/models/score_cache_record.py`, since `ScoreCacheService`, `ScoreCacheReader` (§14.8), `recency_helper.py` (§14.3) and the route (§15.3) all pass them across module boundaries.
 
 ```python
 @dataclass
