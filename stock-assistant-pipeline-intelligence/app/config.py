@@ -97,11 +97,13 @@ class ScoringConfig:
 
 @dataclass
 class ScoreCacheConfig:
+    batch_timeout_ms: int  # env: CACHE_BATCH_TIMEOUT_MS (default 5000)
     noise_filter_threshold: float  # env: NOISE_FILTER_THRESHOLD (default 3.0)
     recency_decay_lambda: float  # env: RECENCY_DECAY_LAMBDA (default 0.1)
     retention_days: int  # env: CACHE_RETENTION_DAYS (default 90)
     full_fetch_page_size: int  # env: CACHE_FULL_FETCH_PAGE_SIZE (default 1000)
     top_k_default: int  # env: TOP_K_DEFAULT (default 20)
+    consumer_name: str  # env: HOSTNAME (default sapi-cache-1), unique per pod
 
 
 @dataclass
@@ -209,11 +211,13 @@ def load_config() -> AppConfig:
             ],
         ),
         score_cache=ScoreCacheConfig(
+            batch_timeout_ms=int(os.environ.get("CACHE_BATCH_TIMEOUT_MS", "5000")),
             noise_filter_threshold=float(os.environ.get("NOISE_FILTER_THRESHOLD", "3.0")),
             recency_decay_lambda=float(os.environ.get("RECENCY_DECAY_LAMBDA", "0.1")),
             retention_days=int(os.environ.get("CACHE_RETENTION_DAYS", "90")),
             full_fetch_page_size=int(os.environ.get("CACHE_FULL_FETCH_PAGE_SIZE", "1000")),
             top_k_default=int(os.environ.get("TOP_K_DEFAULT", "20")),
+            consumer_name=os.environ.get("HOSTNAME", "sapi-cache-1"),
         ),
     )
     return _config

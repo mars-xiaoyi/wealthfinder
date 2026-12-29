@@ -1,10 +1,8 @@
 import asyncio
-import contextlib
 import copy
 import json
 import time
-import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -51,50 +49,6 @@ RULE_SCORE_KEYS = {
     "source_heat_score",
 }
 LLM_SCORE_KEYS = {"adjustment_reason", "score_version", "scored_at"}
-
-
-@pytest.fixture
-async def state_redis(infra: Infra) -> AsyncIterator[redis.asyncio.Redis]:
-    """A raw client on the state Redis, for writing versions the way a build does."""
-    client = redis.asyncio.Redis.from_url(
-        f"redis://127.0.0.1:{infra.redis_state.port}/0", decode_responses=True
-    )
-    yield client
-    await client.aclose()
-
-
-@pytest.fixture
-def monitor_state(
-    infra: Infra, state_redis: redis.asyncio.Redis
-) -> Callable[[], contextlib.AbstractAsyncContextManager[list[str]]]:
-    """Record every command the state Redis receives while the context is open."""
-
-    @contextlib.asynccontextmanager
-    async def monitor() -> AsyncIterator[list[str]]:
-        client = redis.asyncio.Redis.from_url(
-            f"redis://127.0.0.1:{infra.redis_state.port}/0", decode_responses=True
-        )
-        end_marker = f"monitor-end-{uuid.uuid4()}"
-        commands: list[str] = []
-        try:
-            async with client.monitor() as feed:
-
-                async def collect() -> None:
-                    async for entry in feed.listen():
-                        if entry["command"] == f"ECHO {end_marker}":
-                            return
-                        commands.append(entry["command"])
-
-                collector = asyncio.create_task(collect())
-                yield commands
-                # MONITOR output trails the commands; everything before the marker has arrived
-                # once the marker has.
-                await state_redis.echo(end_marker)
-                await asyncio.wait_for(collector, REQUEST_TIMEOUT_S)
-        finally:
-            await client.aclose()
-
-    return monitor
 
 
 async def _get(client: httpx.AsyncClient, query: str) -> httpx.Response:

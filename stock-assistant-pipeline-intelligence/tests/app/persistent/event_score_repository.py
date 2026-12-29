@@ -228,6 +228,25 @@ async def fetch_scores_none(db):
     assert await EventScoreRepository(db).fetch_scores(2, SINCE) == []
 
 
+async def fetch_scores_by_ids_success(db):
+    db.fetch_all.return_value = _rows(UUID(int=1), UUID(int=3))
+
+    result = await EventScoreRepository(db).fetch_scores_by_ids(
+        [UUID(int=1), UUID(int=2), UUID(int=3)]
+    )
+
+    assert result == [_stored_score(UUID(int=1)), _stored_score(UUID(int=3))]
+    db.fetch_all.assert_awaited_once_with(
+        repository_module._SELECT_EVENT_SCORES_BY_IDS_SQL, [UUID(int=1), UUID(int=2), UUID(int=3)]
+    )
+
+
+async def fetch_scores_by_ids_none(db):
+    db.fetch_all.return_value = []
+
+    assert await EventScoreRepository(db).fetch_scores_by_ids([UUID(int=1)]) == []
+
+
 def get_event_score_repository_not_initialized():
     with pytest.raises(ServiceUnavailableError):
         repository_module.get_event_score_repository()

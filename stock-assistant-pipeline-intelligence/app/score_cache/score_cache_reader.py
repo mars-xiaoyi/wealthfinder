@@ -1,8 +1,6 @@
-import json
-
 from app.common.error_categories import ErrorCategory
-from app.common.errors import ParseError, ServiceUnavailableError
-from app.models.score_cache_record import ScoreCacheRecord
+from app.common.errors import ServiceUnavailableError
+from app.models.score_cache_record import ScoreCacheRecord, parse_score_cache_records
 from app.persistent.score_cache_store import get_score_cache_store
 
 
@@ -28,26 +26,12 @@ class ScoreCacheReader:
         raw = await self._score_cache_store.read_cache_version(version)
         if raw is None:
             return None
-        records = _parse_records(version, raw)
+        records = parse_score_cache_records(version, raw)
         # Checked after the read: a build may hold a newer version while it waits, and an older
         # version must not replace it.
         if self._version is None or version > self._version:
             self._version, self._records = version, records
         return records
-
-
-def _parse_records(version: int, raw: str) -> list[ScoreCacheRecord]:
-    """
-    Return the records stored as raw JSON.
-    Error raised when the stored version isn't in the form the build writes.
-    """
-    try:
-        return [ScoreCacheRecord.from_dict(values) for values in json.loads(raw)]
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise ParseError(
-            f"cache version {version} could not be parsed: {exc!r}",
-            category=ErrorCategory.SCORE_CACHE,
-        ) from exc
 
 
 _score_cache_reader: ScoreCacheReader | None = None

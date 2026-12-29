@@ -17,6 +17,12 @@ def _get_version_key(version: int) -> str:
     return f"morning_brief:v{version}"
 
 
+def _build_unavailable_error(exc: Exception) -> ServiceUnavailableError:
+    return ServiceUnavailableError(
+        f"Redis state connection error: {exc!r}", category=ErrorCategory.REDIS
+    )
+
+
 @dataclass(frozen=True)
 class ScoreCachePointer:
     """The current cache version and the time it was built, read together."""
@@ -47,9 +53,7 @@ class ScoreCacheStore:
                 [_CURRENT_VERSION_KEY, _LAST_UPDATED_KEY]
             )
         except REDIS_UNREACHABLE as exc:
-            raise ServiceUnavailableError(
-                f"Redis state connection error: {exc!r}", category=ErrorCategory.REDIS
-            ) from exc
+            raise _build_unavailable_error(exc) from exc
         if version_raw is None:
             return None
         # Written in the same transaction as the version.
@@ -61,8 +65,14 @@ class ScoreCacheStore:
         return await self._read(_get_version_key(version))
 
     async def incr_version_counter(self) -> int:
-        """Return a version number never handed out before."""
-        return await self._state_client.incr(_VERSION_COUNTER_KEY)
+        """
+        Return a version number never handed out before.
+        Error raised when Redis is unreachable.
+        """
+        try:
+            return await self._state_client.incr(_VERSION_COUNTER_KEY)
+        except REDIS_UNREACHABLE as exc:
+            raise _build_unavailable_error(exc) from exc
 
     async def write_cache_version(
         self, version: int, events_json: str, updated_at: datetime, old_version: int | None
@@ -70,6 +80,7 @@ class ScoreCacheStore:
         """
         Store events_json as the version and make it current as of updated_at, dropping
         old_version, all at once: a reader sees either the old version or the new one.
+        Error raised when Redis is unreachable.
         """
 
         def queue_write(pipe: redis.asyncio.client.Pipeline) -> None:
@@ -79,7 +90,10 @@ class ScoreCacheStore:
                 pipe.delete(_get_version_key(old_version))
             pipe.set(_LAST_UPDATED_KEY, updated_at.isoformat())
 
-        await self._state_client.multi_exec(queue_write)
+        try:
+            await self._state_client.multi_exec(queue_write)
+        except REDIS_UNREACHABLE as exc:
+            raise _build_unavailable_error(exc) from exc
 
     async def _read(self, key: str) -> str | None:
         """
@@ -89,9 +103,7 @@ class ScoreCacheStore:
         try:
             return await self._state_client.get(key)
         except REDIS_UNREACHABLE as exc:
-            raise ServiceUnavailableError(
-                f"Redis state connection error: {exc!r}", category=ErrorCategory.REDIS
-            ) from exc
+            raise _build_unavailable_error(exc) from exc
 
 
 _score_cache_store: ScoreCacheStore | None = None

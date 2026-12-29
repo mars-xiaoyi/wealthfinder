@@ -502,7 +502,7 @@ async def start_crash_restarted(start_scoring, probe):
     assert restarted_task is not crashed_task
     assert await probe.scored() == [{"event_id": str(event_id), "v": "1"}]
     # HKEX is refused on purpose, so the HK Stock List is not ready.
-    other_layers = {"entity_analysis": "ok", "aggregation": "ok", "cache": "error"}
+    other_layers = {"entity_analysis": "ok", "aggregation": "ok", "cache": "ok"}
     assert while_crashed.status_code == 503
     assert while_crashed.json() == {
         "status": "unhealthy",

@@ -84,6 +84,8 @@ def load_config_defaults():
     assert config.score_cache.retention_days == 90
     assert config.score_cache.full_fetch_page_size == 1000
     assert config.score_cache.top_k_default == 20
+    assert config.score_cache.batch_timeout_ms == 5000
+    assert config.score_cache.consumer_name == "sapi-cache-1"
 
 
 def load_config_overrides(monkeypatch):
@@ -93,6 +95,7 @@ def load_config_overrides(monkeypatch):
     monkeypatch.setenv("CACHE_RETENTION_DAYS", "30")
     monkeypatch.setenv("CACHE_FULL_FETCH_PAGE_SIZE", "50")
     monkeypatch.setenv("TOP_K_DEFAULT", "10")
+    monkeypatch.setenv("CACHE_BATCH_TIMEOUT_MS", "800")
     monkeypatch.setenv("DB_CLOSE_TIMEOUT_S", "3")
     monkeypatch.setenv("DB_WRITE_MAX_RETRY", "5")
     monkeypatch.setenv("DB_RETRY_BASE_WAIT_MS", "50")
@@ -188,6 +191,8 @@ def load_config_overrides(monkeypatch):
     assert config.score_cache.retention_days == 30
     assert config.score_cache.full_fetch_page_size == 50
     assert config.score_cache.top_k_default == 10
+    assert config.score_cache.batch_timeout_ms == 800
+    assert config.score_cache.consumer_name == "sapi-pod-7"
 
 
 @pytest.mark.parametrize("missing", list(REQUIRED_ENV))

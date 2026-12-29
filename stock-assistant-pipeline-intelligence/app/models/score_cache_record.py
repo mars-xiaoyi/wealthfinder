@@ -1,9 +1,12 @@
 import dataclasses
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+from app.common.error_categories import ErrorCategory
+from app.common.errors import ParseError
 from app.models.entity_event import EventTypeEnum
 from app.models.event import EntitySource
 from app.models.event_score import RuleScore
@@ -162,3 +165,17 @@ class ScoreCacheRecord:
             event=ScoreCacheEventDetail.from_dict(values["event"]),
             score=ScoreCacheScoreDetail.from_dict(values["score"]),
         )
+
+
+def parse_score_cache_records(version: int, raw: str) -> list[ScoreCacheRecord]:
+    """
+    Return the records of the cache version stored as raw JSON.
+    Error raised when the stored version isn't in the form the build writes.
+    """
+    try:
+        return [ScoreCacheRecord.from_dict(values) for values in json.loads(raw)]
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ParseError(
+            f"cache version {version} could not be parsed: {exc!r}",
+            category=ErrorCategory.SCORE_CACHE,
+        ) from exc

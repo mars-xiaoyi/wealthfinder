@@ -110,11 +110,13 @@ def config():
             event_type_score=[],
         ),
         score_cache=ScoreCacheConfig(
+            batch_timeout_ms=5000,
             noise_filter_threshold=3.0,
             recency_decay_lambda=0.1,
             retention_days=90,
             full_fetch_page_size=1000,
             top_k_default=20,
+            consumer_name="sapi-cache-1",
         ),
     )
 

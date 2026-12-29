@@ -95,10 +95,10 @@ class RedisStreamClient:
             for message_id, fields in entries
         ]
 
-    async def ack(self, stream: str, group: str, message_id: str) -> None:
-        """Acknowledge a message. Call only once every write its processing implies has
-        committed."""
-        await self._client.xack(stream, group, message_id)
+    async def ack(self, stream: str, group: str, *message_ids: str) -> None:
+        """Acknowledge one or more messages, at least one. Call only once every write their
+        processing implies has committed."""
+        await self._client.xack(stream, group, *message_ids)
 
     async def autoclaim(
         self, stream: str, group: str, consumer: str, min_idle_ms: int, count: int

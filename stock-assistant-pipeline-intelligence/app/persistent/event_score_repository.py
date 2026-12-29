@@ -41,6 +41,8 @@ _SELECT_SCORED_AGGREGATION_UPDATED_AT_SQL = (
     "SELECT scored_aggregation_updated_at FROM event_scores WHERE event_id = $1"
 )
 
+_SELECT_EVENT_SCORES_BY_IDS_SQL = "SELECT * FROM event_scores WHERE event_id = ANY($1)"
+
 # Keyset pagination on event_id: every page costs the same, however deep into the table.
 _SELECT_EVENT_SCORES_PAGE_SQL = """
     SELECT * FROM event_scores
@@ -123,6 +125,11 @@ class EventScoreRepository:
         """
         row = await self._db.fetch_one(_SELECT_SCORED_AGGREGATION_UPDATED_AT_SQL, event_id)
         return row["scored_aggregation_updated_at"] if row is not None else None
+
+    async def fetch_scores_by_ids(self, event_ids: list[UUID]) -> list[EventScore]:
+        """Return the stored score of each of the Events that has one, in no particular order."""
+        rows = await self._db.fetch_all(_SELECT_EVENT_SCORES_BY_IDS_SQL, event_ids)
+        return [_row_to_event_score(row) for row in rows]
 
     async def fetch_scores(
         self, page_size: int, aggregation_updated_since: datetime
