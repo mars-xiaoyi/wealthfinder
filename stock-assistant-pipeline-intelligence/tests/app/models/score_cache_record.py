@@ -2,6 +2,11 @@ import json
 from datetime import UTC, datetime
 from uuid import UUID
 
+import pytest
+
+from app.common.error_categories import ErrorCategory
+from app.common.errors import ParseError
+from app.models import score_cache_record as score_cache_record_module
 from app.models.entity_event import EventTypeEnum
 from app.models.event import EntitySource
 from app.models.event_score import RuleScore
@@ -142,3 +147,30 @@ def score_cache_record_to_dict_success():
 
 def score_cache_record_from_dict_success():
     assert ScoreCacheRecord.from_dict(RECORD_VALUES) == RECORD
+
+
+def parse_score_cache_records_success():
+    assert score_cache_record_module.parse_score_cache_records(
+        7, json.dumps([RECORD_VALUES, RECORD_VALUES])
+    ) == [RECORD, RECORD]
+
+
+@pytest.mark.parametrize(
+    ("stored", "cause"),
+    [
+        pytest.param("[{", json.JSONDecodeError, id="not_json"),
+        pytest.param('[{"event_id": "not-a-uuid"}]', ValueError, id="invalid_value"),
+        pytest.param(
+            '[{"event_id": "00000000-0000-0000-0000-00000000000a"}]', KeyError, id="missing_key"
+        ),
+        pytest.param("[1]", TypeError, id="not_a_record"),
+        pytest.param('[{"event_id": 5}]', AttributeError, id="wrong_type"),
+    ],
+)
+def parse_score_cache_records_unparsable(stored, cause):
+    with pytest.raises(ParseError) as exc_info:
+        score_cache_record_module.parse_score_cache_records(7, stored)
+
+    assert exc_info.value.error_code == "COMMON-6000"
+    assert exc_info.value.category is ErrorCategory.SCORE_CACHE
+    assert type(exc_info.value.__cause__) is cause

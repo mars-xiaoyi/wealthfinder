@@ -30,6 +30,7 @@ class EventScoredStream:
 
     NAME: Final = "stream:event_scored"
     VERSION: Final = "1"
+    CONSUMER_GROUP: Final = "sapi-cache"
 
 
 class EntityAnalysisDeadLetterStream:

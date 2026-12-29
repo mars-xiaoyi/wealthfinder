@@ -130,10 +130,11 @@ async def read_from_empty(redis_mock):
     )
 
 
-async def ack(redis_mock):
-    await RedisStreamClient(redis_mock, RECONNECT_INTERVAL_S).ack(STREAM, GROUP, "1-0")
+@pytest.mark.parametrize("message_ids", [["1-0"], ["1-0", "2-0", "3-0"]], ids=["one", "several"])
+async def ack_success(redis_mock, message_ids):
+    await RedisStreamClient(redis_mock, RECONNECT_INTERVAL_S).ack(STREAM, GROUP, *message_ids)
 
-    redis_mock.xack.assert_awaited_once_with(STREAM, GROUP, "1-0")
+    redis_mock.xack.assert_awaited_once_with(STREAM, GROUP, *message_ids)
 
 
 def _pending(message_id: str, times_delivered: int) -> list[dict[str, object]]:

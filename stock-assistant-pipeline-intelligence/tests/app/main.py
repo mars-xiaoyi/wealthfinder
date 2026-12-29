@@ -78,11 +78,13 @@ CONFIG = AppConfig(
         event_type_score=[],
     ),
     score_cache=ScoreCacheConfig(
+        batch_timeout_ms=5000,
         noise_filter_threshold=3.0,
         recency_decay_lambda=0.1,
         retention_days=90,
         full_fetch_page_size=1000,
         top_k_default=20,
+        consumer_name="sapi-cache-1",
     ),
 )
 
@@ -154,6 +156,9 @@ def infra(monkeypatch):
     score_cache_service = MagicMock()
     score_cache_service.build_initial_version = AsyncMock()
     create_score_cache_service = MagicMock(return_value=score_cache_service)
+    score_cache_consumer_cls = MagicMock(
+        return_value=MagicMock(start=_consume_until_cancelled("score_cache_consumer"))
+    )
     calls.attach_mock(create_db, "create_db_client")
     calls.attach_mock(create_stream, "create_stream_client")
     calls.attach_mock(create_state, "create_state_client")
@@ -177,6 +182,7 @@ def infra(monkeypatch):
     calls.attach_mock(create_score_cache_reader, "create_score_cache_reader")
     calls.attach_mock(create_score_cache_service, "create_score_cache_service")
     calls.attach_mock(score_cache_service.build_initial_version, "build_initial_cache_version")
+    calls.attach_mock(score_cache_consumer_cls, "ScoreCacheConsumer")
     monkeypatch.setattr(main_module, "load_config", MagicMock(return_value=CONFIG))
     monkeypatch.setattr(main_module, "create_db_client", create_db)
     monkeypatch.setattr(main_module, "create_stream_client", create_stream)
@@ -200,6 +206,7 @@ def infra(monkeypatch):
     monkeypatch.setattr(main_module, "create_score_cache_store", create_score_cache_store)
     monkeypatch.setattr(main_module, "create_score_cache_reader", create_score_cache_reader)
     monkeypatch.setattr(main_module, "create_score_cache_service", create_score_cache_service)
+    monkeypatch.setattr(main_module, "ScoreCacheConsumer", score_cache_consumer_cls)
     return calls
 
 
@@ -232,14 +239,17 @@ STARTUP_CALLS = [
     "ScoringConsumer",
     "create_score_cache_service",
     "build_initial_cache_version",
+    "ScoreCacheConsumer",
     "consumer_started",
     "aggregation_consumer_started",
     "scoring_consumer_started",
+    "score_cache_consumer_started",
 ]
 SHUTDOWN_CALLS = [
     "consumer_cancelled",
     "aggregation_consumer_cancelled",
     "scoring_consumer_cancelled",
+    "score_cache_consumer_cancelled",
     "aggregation_service_close",
     "llm_adapter_close",
     "http_client_aclose",
@@ -288,18 +298,21 @@ async def lifespan(infra):
         infra.create_score_cache_reader.assert_called_once_with()
         infra.create_score_cache_service.assert_called_once_with(CONFIG.score_cache)
         infra.build_initial_cache_version.assert_awaited_once_with()
+        infra.ScoreCacheConsumer.assert_called_once_with(CONFIG.score_cache, CONFIG.redis)
 
         layer_tasks = layer_tasks_module.get_layer_tasks()
-        assert set(layer_tasks) == {"entity_analysis", "aggregation", "scoring"}
+        assert set(layer_tasks) == {"entity_analysis", "aggregation", "scoring", "cache"}
         assert not layer_tasks["entity_analysis"].done()
         assert not layer_tasks["aggregation"].done()
         assert not layer_tasks["scoring"].done()
+        assert not layer_tasks["cache"].done()
 
     assert _call_names(infra) == STARTUP_CALLS + SHUTDOWN_CALLS
     infra.db_close.assert_awaited_once_with(CONFIG.db.close_timeout_s)
     assert layer_tasks["entity_analysis"].cancelled()
     assert layer_tasks["aggregation"].cancelled()
     assert layer_tasks["scoring"].cancelled()
+    assert layer_tasks["cache"].cancelled()
 
 
 @pytest.mark.parametrize(

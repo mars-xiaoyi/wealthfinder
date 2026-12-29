@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+from app.common.error_categories import ErrorCategory
+from app.common.errors import ParseError, ServiceUnavailableError
 from app.config import ScoreCacheConfig
 from app.logger import get_logger
 from app.models.event import Event
@@ -13,6 +15,7 @@ from app.models.score_cache_record import (
     ScoreCacheLLMScoreDetail,
     ScoreCacheRecord,
     ScoreCacheScoreDetail,
+    parse_score_cache_records,
 )
 from app.persistent.event_repository import get_event_repository
 from app.persistent.event_score_repository import get_event_score_repository
@@ -134,6 +137,62 @@ class ScoreCacheService:
             return
         await self._build_full()
 
+    async def build_new_version(self, event_ids: list[UUID]) -> None:
+        """
+        Write a new version: the current one with recency brought up to date, updated with the
+        given Events' scores and without the Events past the retention window. Without a current
+        version, the new one holds every recent scored Event instead.
+        """
+        started = time.perf_counter()
+        current_version = await self._score_cache_store.get_current_version()
+        current = (
+            await self._read_cached_records(current_version)
+            if current_version is not None
+            else None
+        )
+        if current is None:
+            await self._build_full()
+            return
+        cutoff = datetime.now(UTC) - timedelta(days=self._config.retention_days)
+        scores = await self._event_score_repo.fetch_scores_by_ids(event_ids)
+        events = {
+            event.event_id: event
+            for event in await self._event_repo.fetch_events([score.event_id for score in scores])
+        }
+        candidates = _build_candidate_records(scores, events, self._config.recency_decay_lambda)
+        merged = _drop_expired(
+            _incremental_merge(current, candidates, self._config.noise_filter_threshold), cutoff
+        )
+        sorted_records = sorted(merged.values(), key=ranking_key, reverse=True)
+        await self._write_new_version(sorted_records, current_version, started)
+
+    async def _read_cached_records(self, version: int) -> dict[UUID, ScoreCacheRecord] | None:
+        """The version's records with recency as of now, or None if the version doesn't exist
+        or can't be parsed."""
+        events_json = await self._score_cache_store.read_cache_version(version)
+        if events_json is None:
+            return None
+        try:
+            stored = parse_score_cache_records(version, events_json)
+        except ParseError as exc:
+            # E.g. written in an older record format: rebuilt from the scores instead.
+            logger.log(exc.log_level, exc.dev_message, exc_info=exc)
+            return None
+        records = {}
+        for record in stored:
+            # From the stored scores, never the displayed ones, so decay doesn't compound.
+            recency = apply_recency(
+                record.event.aggregation_updated_at,
+                record.score.stored_base_rule_score,
+                record.score.direction,
+                record.score.stock_impact_score,
+                self._config.recency_decay_lambda,
+            )
+            record.base_rule_score = recency.base_rule_score
+            record.abs_final_score = recency.abs_final_score
+            records[record.event_id] = record
+        return records
+
     async def _build_full(self) -> None:
         """
         Write a new version holding every scored Event that clears the noise threshold and is
@@ -177,6 +236,18 @@ class ScoreCacheService:
 
 
 _score_cache_service: ScoreCacheService | None = None
+
+
+def get_score_cache_service() -> ScoreCacheService:
+    """
+    Return the process's one ScoreCacheService instance.
+    Error raised when called before create_score_cache_service() has run.
+    """
+    if _score_cache_service is None:
+        raise ServiceUnavailableError(
+            "cache service is not initialized", category=ErrorCategory.SCORE_CACHE
+        )
+    return _score_cache_service
 
 
 def create_score_cache_service(config: ScoreCacheConfig) -> ScoreCacheService:

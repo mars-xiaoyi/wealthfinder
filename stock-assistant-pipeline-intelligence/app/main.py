@@ -26,6 +26,7 @@ from app.persistent.event_score_repository import create_event_score_repository
 from app.persistent.score_cache_store import create_score_cache_store
 from app.redis.state_client import create_state_client
 from app.redis.stream_client import create_stream_client
+from app.score_cache.score_cache_consumer import ScoreCacheConsumer
 from app.score_cache.score_cache_reader import create_score_cache_reader
 from app.score_cache.score_cache_service import create_score_cache_service
 from app.scoring.scoring_consumer import ScoringConsumer
@@ -98,6 +99,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await score_cache_service.build_initial_version()
         except Exception:
             logger.critical("Cache: startup build failed", exc_info=True)
+        score_cache_consumer = ScoreCacheConsumer(config.score_cache, config.redis)
 
         layer_tasks: dict[Layer, asyncio.Task[None]] = {}
         shutting_down = False
@@ -144,6 +146,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             Layer.AGGREGATION, aggregation_consumer.start
         )
         layer_tasks[Layer.SCORING] = _make_monitored(Layer.SCORING, scoring_consumer.start)
+        layer_tasks[Layer.CACHE] = asyncio.create_task(score_cache_consumer.start())
         register_layer_tasks(layer_tasks)
 
         async def _cancel_layer_tasks() -> None:

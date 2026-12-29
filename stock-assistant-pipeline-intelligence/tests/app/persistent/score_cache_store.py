@@ -13,6 +13,10 @@ from app.redis import state_client as state_client_module
 from app.redis.state_client import RedisStateClient
 
 UPDATED_AT = datetime(2026, 9, 8, 3, 0, 5, tzinfo=UTC)
+REDIS_UNREACHABLE_ERRORS = [
+    pytest.param(redis.exceptions.ConnectionError("refused"), id="connection_error"),
+    pytest.param(redis.exceptions.TimeoutError("timed out"), id="timeout"),
+]
 
 
 @pytest.fixture(autouse=True)
@@ -70,13 +74,7 @@ async def read_cache_version_missing(state_client):
     assert await ScoreCacheStore().read_cache_version(7) is None
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        pytest.param(redis.exceptions.ConnectionError("refused"), id="connection_error"),
-        pytest.param(redis.exceptions.TimeoutError("timed out"), id="timeout"),
-    ],
-)
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
 @pytest.mark.parametrize(
     "read",
     [
@@ -105,6 +103,18 @@ async def incr_version_counter_success(state_client):
     state_client.incr.assert_awaited_once_with("morning_brief:version_counter")
 
 
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
+async def incr_version_counter_redis_unreachable(state_client, error):
+    state_client.incr.side_effect = error
+
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        await ScoreCacheStore().incr_version_counter()
+
+    assert exc_info.value.error_code == "COMMON-5001"
+    assert exc_info.value.category is ErrorCategory.REDIS
+    assert exc_info.value.__cause__ is error
+
+
 @pytest.mark.parametrize(
     ("old_version", "deleted"),
     [
@@ -127,6 +137,18 @@ async def write_cache_version_success(state_client, old_version, deleted):
         *deleted,
         mock.call.set("morning_brief:last_updated", "2026-09-08T03:00:05+00:00"),
     ]
+
+
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
+async def write_cache_version_redis_unreachable(state_client, error):
+    state_client.multi_exec.side_effect = error
+
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        await ScoreCacheStore().write_cache_version(8, "[]", UPDATED_AT, 7)
+
+    assert exc_info.value.error_code == "COMMON-5001"
+    assert exc_info.value.category is ErrorCategory.REDIS
+    assert exc_info.value.__cause__ is error
 
 
 def get_score_cache_store_not_initialized():
