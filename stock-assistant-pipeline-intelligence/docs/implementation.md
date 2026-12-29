@@ -4831,7 +4831,7 @@ Split like the other layers (§11.1, §12.1, §13.1), along the batch boundary: 
 
 The build pipeline (§14.3–§14.5) pairs each `Event` with its `EventScore` by `event_id`, from two repository reads (`fetch_events()`, `fetch_scores()`/`fetch_scores_by_ids()`, §10.2/§10.3) rather than a join (rule 9): `events: dict[UUID, Event]` plus `scores: list[EventScore]`. `_build_candidate_records()` (§14.3) is the only place that needs both halves.
 
-The cache's own record shape is typed: `ScoreCacheRecord`/`ScoreCacheEventDetail`/`ScoreCacheScoreDetail` mirror `ScoredEventRecord`/`EventDetail`/`ScoreDetail` (§3.5) plus three internal-only fields (§14.3), with `to_dict()`/`from_dict()` for the raw JSON in `write_cache_version()`/`read_cache_version()` (§14.5). They live in `app/models/score_cache_record.py`, since `ScoreCacheService`, `ScoreCacheReader` (§14.8), `recency_helper.py` (§14.3) and the route (§15.3) all pass them across module boundaries.
+The cache's own record shape is typed: `ScoreCacheRecord`/`ScoreCacheEventDetail`/`ScoreCacheScoreDetail` mirror `ScoredEventRecord`/`EventDetail`/`ScoreDetail` (§3.5) plus three internal-only fields (§14.3), with `to_dict()`/`from_dict()` for the raw JSON in `write_cache_version()`/`read_cache_version()` (§14.5), and `parse_score_cache_records(version, raw)` — a whole stored version to `list[ScoreCacheRecord]`, raising `ParseError` (`SCORE_CACHE`) when it isn't in the form the build writes — shared by `_refresh_cached_records()` and `ScoreCacheReader.get_records()` (§14.8). They live in `app/models/score_cache_record.py`, since `ScoreCacheService`, `ScoreCacheReader` (§14.8), `recency_helper.py` (§14.3) and the route (§15.3) all pass them across module boundaries.
 
 ```python
 @dataclass
@@ -4955,18 +4955,22 @@ class ScoreCacheService:
 
     async def _refresh_cached_records(self, current_version: int) -> Optional[dict[UUID, ScoreCacheRecord]]:
         """Recomputes recency for every Event already in the cache, with no DB read: parses the
-        cache's JSON via ScoreCacheRecord.from_dict() and calls apply_recency() (§14.3) from the
+        cache's JSON via parse_score_cache_records() and calls apply_recency() (§14.3) from the
         fixed, never-adjusted internal fields (aggregation_updated_at,
         score.stored_base_rule_score, score.direction) plus score.stock_impact_score.
         Recomputing from fixed values avoids compounding decay (§14.3). Returns
         {event_id: record} for _incremental_merge() (§14.4) as `current`, or None if the
-        version's key is missing."""
+        version's key is missing or the version can't be parsed."""
         raw = await self._score_cache_store.read_cache_version(current_version)
         if raw is None:   # no SAPI path deletes the current version: Redis lost the key
             return None
+        try:
+            stored = parse_score_cache_records(current_version, raw)
+        except ParseError as exc:   # e.g. written in an older record format
+            logger.log(exc.log_level, exc.dev_message, exc_info=exc)
+            return None
         refreshed = {}
-        for item in json.loads(raw):
-            record = ScoreCacheRecord.from_dict(item)
+        for record in stored:
             record.base_rule_score, record.abs_final_score = apply_recency(
                 record.event.aggregation_updated_at, record.score.stored_base_rule_score,
                 record.score.direction, record.score.stock_impact_score, self._config.recency_decay_lambda,
@@ -4983,7 +4987,7 @@ class ScoreCacheService:
     async def _build_full(self) -> int:
         """A cache version from every scored Event — the only full DB fetch. Used by
         build_initial_version() at startup, and by build_new_version() when no version
-        exists yet (the startup build failed) or the current one's key is gone, so a DB that was down at boot still gets
+        exists yet (the startup build failed) or the current one is gone or unparseable, so a DB that was down at boot still gets
         every Event inside the retention window into the cache on the first successful build.
         1. cutoff = the retention cutoff (§14.4); scores = await
            self._event_score_repo.fetch_scores(self._config.full_fetch_page_size, cutoff)
@@ -5017,8 +5021,9 @@ class ScoreCacheService:
            scores (they're written before stream:event_scored is published, §13.1), so the
            cache starts from the whole retention window, not from this batch alone.
         2. current = await self._refresh_cached_records(current_version) — CPU only, no DB read.
-           None — the pointer names a version whose key is gone: await self._build_full()
-           and return, as in step 1, rather than building from this batch alone.
+           None — the pointer names a version whose key is gone or that can't be parsed
+           (e.g. written in an older record format): await self._build_full() and return, as
+           in step 1, rather than building from this batch alone or failing every batch.
         3. scores = await self._event_score_repo.fetch_scores_by_ids(event_ids) (§10.3) — this
            batch only.
         4. events = {e.event_id: e for e in await
@@ -5295,7 +5300,7 @@ class ScoreCacheReader:
         raw = await self._score_cache_store.read_cache_version(version)
         if raw is None:
             return None
-        records = [ScoreCacheRecord.from_dict(item) for item in json.loads(raw)]   # failure → ParseError (§15.3)
+        records = parse_score_cache_records(version, raw)   # failure → ParseError (§14.1, §15.3)
         if self._version is None or version > self._version:   # never replace a newer held version with an older one
             self._version, self._records = version, records
         return records
