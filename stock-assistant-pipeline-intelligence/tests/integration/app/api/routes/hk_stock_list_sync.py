@@ -19,7 +19,7 @@ REAL_HKEX_URLS = {name: getattr(hk_stock_list, name) for name in HKEX_URL_CONSTA
 MIN_ENTRIES, MAX_ENTRIES = 1000, 5000
 
 READY_BODY = {
-    "status": "degraded",
+    "status": "healthy",
     "database": "ok",
     "redis_stream": "ok",
     "redis_state": "ok",
@@ -28,7 +28,7 @@ READY_BODY = {
         "entity_analysis": "ok",
         "aggregation": "ok",
         "scoring": "ok",
-        "cache": "error",
+        "cache": "ok",
     },
 }
 NOT_READY_BODY = {**READY_BODY, "status": "unhealthy", "hk_stock_list": "not_ready"}

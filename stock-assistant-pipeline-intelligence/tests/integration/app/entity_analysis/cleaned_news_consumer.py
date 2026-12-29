@@ -342,7 +342,7 @@ async def start_crash_restarted(start_consumer, streams, stub_sadi):
         assert log["log_level"] == "critical"
         assert log["layer"] == "entity_analysis"
         assert isinstance(log["exc_info"], redis.exceptions.ResponseError)
-    other_layers = {"aggregation": "ok", "scoring": "ok", "cache": "error"}
+    other_layers = {"aggregation": "ok", "scoring": "ok", "cache": "ok"}
     assert while_crashed.status_code == 200
     assert while_crashed.json() == {
         "status": "degraded",
@@ -355,6 +355,7 @@ async def start_crash_restarted(start_consumer, streams, stub_sadi):
     assert restarted.status_code == 200
     assert restarted.json() == {
         **while_crashed.json(),
+        "status": "healthy",
         "layers": {"entity_analysis": "ok", **other_layers},
     }
     assert restarted_task is not crashed_task

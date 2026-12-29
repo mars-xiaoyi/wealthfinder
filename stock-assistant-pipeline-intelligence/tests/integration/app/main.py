@@ -25,7 +25,7 @@ NOT_READY_BODY = {
         "entity_analysis": "ok",
         "aggregation": "ok",
         "scoring": "ok",
-        "cache": "error",
+        "cache": "ok",
     },
 }
 

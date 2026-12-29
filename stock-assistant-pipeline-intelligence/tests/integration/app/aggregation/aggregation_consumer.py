@@ -439,7 +439,7 @@ async def start_crash_restarted(start_aggregation, probe):
     assert not crashed_task.cancelled()
     assert restarted_task is not crashed_task
     # HKEX is refused on purpose, so the HK Stock List is not ready.
-    other_layers = {"entity_analysis": "ok", "scoring": "ok", "cache": "error"}
+    other_layers = {"entity_analysis": "ok", "scoring": "ok", "cache": "ok"}
     assert while_crashed.status_code == 503
     assert while_crashed.json() == {
         "status": "unhealthy",

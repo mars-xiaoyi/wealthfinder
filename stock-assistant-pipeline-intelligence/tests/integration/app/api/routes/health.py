@@ -19,10 +19,9 @@ pytestmark = [pytest.mark.live, pytest.mark.timeout(120)]
 COMPONENTS = ("database", "redis_stream", "redis_state")
 REQUEST_TIMEOUT_S = 10
 
-# Everything up and the real HK Stock List loaded: degraded, because the Cache layer doesn't
-# exist yet.
+# Everything up and the real HK Stock List loaded.
 ALL_UP_BODY = {
-    "status": "degraded",
+    "status": "healthy",
     "database": "ok",
     "redis_stream": "ok",
     "redis_state": "ok",
@@ -31,7 +30,7 @@ ALL_UP_BODY = {
         "entity_analysis": "ok",
         "aggregation": "ok",
         "scoring": "ok",
-        "cache": "error",
+        "cache": "ok",
     },
 }
 
