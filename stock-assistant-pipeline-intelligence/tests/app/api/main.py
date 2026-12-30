@@ -8,3 +8,4 @@ def create_app():
     assert ("/v1/health", "GET") in routes
     assert ("/v1/morning-brief", "GET") in routes
     assert ("/v1/admin/hk-stock-list-sync", "POST") in routes
+    assert ("/v1/admin/morning-brief-refresh", "POST") in routes

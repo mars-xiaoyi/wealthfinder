@@ -129,43 +129,54 @@ class ScoreCacheService:
         self._score_cache_store = get_score_cache_store()
         self._score_cache_reader = get_score_cache_reader()
         self._config = config
+        # Builds never overlap: each one writes over the version the previous one made current.
+        self._build_lock = asyncio.Lock()
 
     async def build_initial_version(self) -> None:
         """
         Build the first cache version from every recent scored Event, unless a version exists.
         """
-        if await self._score_cache_store.get_current_version() is not None:
-            return
-        await self._build_full()
-
-    async def build_new_version(self, event_ids: list[UUID]) -> None:
-        """
-        Write a new version: the current one with recency brought up to date, updated with the
-        given Events' scores and without the Events past the retention window. Without a current
-        version, the new one holds every recent scored Event instead.
-        """
-        started = time.perf_counter()
-        current_version = await self._score_cache_store.get_current_version()
-        current = (
-            await self._read_cached_records(current_version)
-            if current_version is not None
-            else None
-        )
-        if current is None:
+        async with self._build_lock:
+            if await self._score_cache_store.get_current_version() is not None:
+                return
             await self._build_full()
-            return
-        cutoff = datetime.now(UTC) - timedelta(days=self._config.retention_days)
-        scores = await self._event_score_repo.fetch_scores_by_ids(event_ids)
-        events = {
-            event.event_id: event
-            for event in await self._event_repo.fetch_events([score.event_id for score in scores])
-        }
-        candidates = _build_candidate_records(scores, events, self._config.recency_decay_lambda)
-        merged = _drop_expired(
-            _incremental_merge(current, candidates, self._config.noise_filter_threshold), cutoff
-        )
-        sorted_records = sorted(merged.values(), key=ranking_key, reverse=True)
-        await self._write_new_version(sorted_records, current_version, started)
+
+    async def build_new_version(self, event_ids: list[UUID]) -> int:
+        """
+        Write a new version and return it: the current one with recency brought up to date,
+        updated with the given Events' scores and without the Events past the retention window.
+        Without a current version, the new one holds every recent scored Event instead.
+        """
+        async with self._build_lock:
+            started = time.perf_counter()
+            current_version = await self._score_cache_store.get_current_version()
+            current = (
+                await self._read_cached_records(current_version)
+                if current_version is not None
+                else None
+            )
+            if current is None:
+                return await self._build_full()
+            cutoff = datetime.now(UTC) - timedelta(days=self._config.retention_days)
+            candidates: dict[UUID, ScoreCacheCandidate] = {}
+            # No Events is the daily refresh: nothing to read from the database.
+            if event_ids:
+                scores = await self._event_score_repo.fetch_scores_by_ids(event_ids)
+                events = {
+                    event.event_id: event
+                    for event in await self._event_repo.fetch_events(
+                        [score.event_id for score in scores]
+                    )
+                }
+                candidates = _build_candidate_records(
+                    scores, events, self._config.recency_decay_lambda
+                )
+            merged = _drop_expired(
+                _incremental_merge(current, candidates, self._config.noise_filter_threshold),
+                cutoff,
+            )
+            sorted_records = sorted(merged.values(), key=ranking_key, reverse=True)
+            return await self._write_new_version(sorted_records, current_version, started)
 
     async def orphan_cleanup_loop(self) -> None:
         """Remove the versions older than the current one at every cleanup interval, until
@@ -220,10 +231,10 @@ class ScoreCacheService:
             records[record.event_id] = record
         return records
 
-    async def _build_full(self) -> None:
+    async def _build_full(self) -> int:
         """
         Write a new version holding every scored Event that clears the noise threshold and is
-        inside the retention window.
+        inside the retention window, and return it.
         """
         started = time.perf_counter()
         cutoff = datetime.now(UTC) - timedelta(days=self._config.retention_days)
@@ -240,12 +251,13 @@ class ScoreCacheService:
             _incremental_merge({}, candidates, self._config.noise_filter_threshold), cutoff
         )
         sorted_records = sorted(merged.values(), key=ranking_key, reverse=True)
-        await self._write_new_version(sorted_records, None, started)
+        return await self._write_new_version(sorted_records, None, started)
 
     async def _write_new_version(
         self, sorted_records: list[ScoreCacheRecord], old_version: int | None, started: float
-    ) -> None:
-        """Store the records as a new version that replaces old_version as the current one."""
+    ) -> int:
+        """Store the records as a new version that replaces old_version as the current one, and
+        return it."""
         new_version = await self._score_cache_store.incr_version_counter()
         events_json = json.dumps(
             [record.to_dict() for record in sorted_records], ensure_ascii=False
@@ -260,6 +272,7 @@ class ScoreCacheService:
             records=len(sorted_records),
             latency_ms=(time.perf_counter() - started) * 1000,
         )
+        return new_version
 
 
 _score_cache_service: ScoreCacheService | None = None
