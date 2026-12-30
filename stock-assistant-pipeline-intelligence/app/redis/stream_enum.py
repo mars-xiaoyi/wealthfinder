@@ -49,3 +49,9 @@ class ScoringDeadLetterStream:
     """The stream of messages the Scoring layer could not process."""
 
     NAME: Final = "stream:scoring_dead_letter"
+
+
+class CacheDeadLetterStream:
+    """The stream of messages the Cache layer could not process."""
+
+    NAME: Final = "stream:cache_dead_letter"

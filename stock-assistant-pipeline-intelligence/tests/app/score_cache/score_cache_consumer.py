@@ -11,7 +11,7 @@ from app.common.errors import ServiceUnavailableError
 from app.config import RedisConfig, ScoreCacheConfig
 from app.db.errors import DatabaseError
 from app.redis import stream_client as stream_client_module
-from app.redis.stream_client import RedisStreamClient, StreamMessage
+from app.redis.stream_client import ReclaimedMessage, RedisStreamClient, StreamMessage
 from app.score_cache import score_cache_service as score_cache_service_module
 from app.score_cache.score_cache_consumer import ScoreCacheConsumer
 from app.score_cache.score_cache_service import ScoreCacheService
@@ -21,6 +21,7 @@ pytestmark = [pytest.mark.timeout(5)]
 
 CONFIG = ScoreCacheConfig(
     batch_timeout_ms=50,
+    max_retry=3,
     noise_filter_threshold=3.0,
     recency_decay_lambda=0.1,
     retention_days=90,
@@ -34,6 +35,13 @@ REDIS_CONFIG = RedisConfig(
     reconnect_interval_s=3,
     stream_claim_timeout_ms=1500,
 )
+# A claim timeout shorter than one idle read, so the second iteration sweeps.
+REDIS_CONFIG_SHORT_CLAIM = RedisConfig(
+    stream_url="redis://localhost/0",
+    state_url="redis://localhost/1",
+    reconnect_interval_s=3,
+    stream_claim_timeout_ms=40,
+)
 ID_A = UUID("00000000-0000-0000-0000-0000000000e1")
 ID_B = UUID("00000000-0000-0000-0000-0000000000e2")
 ID_C = UUID("00000000-0000-0000-0000-0000000000e3")
@@ -42,9 +50,12 @@ MESSAGE_B = StreamMessage(id="2-0", fields={"event_id": str(ID_B), "v": "1"})
 MESSAGE_C = StreamMessage(id="4-0", fields={"event_id": str(ID_C), "v": "1"})
 # A later score of A's Event, as a separate stream entry.
 MESSAGE_A2 = StreamMessage(id="3-0", fields={"event_id": str(ID_A), "v": "1"})
-INVALID_FIELDS = [
+RECLAIMED_A = ReclaimedMessage(id="1-0", fields={"event_id": str(ID_A), "v": "1"}, delivery_count=2)
+MALFORMED_FIELDS = [
     pytest.param({"v": "1"}, id="missing_event_id"),
     pytest.param({"event_id": "not-a-uuid", "v": "1"}, id="invalid_event_id"),
+    pytest.param({"event_id": str(ID_C)}, id="missing_v"),
+    pytest.param({"event_id": str(ID_C), "v": "2"}, id="unrecognised_v"),
 ]
 # A read that waits out its whole block time, with nothing to read.
 IDLE = "idle"
@@ -55,6 +66,7 @@ _real_sleep = asyncio.sleep
 @pytest.fixture
 def redis_stream(monkeypatch):
     client = AsyncMock(spec=RedisStreamClient)
+    client.autoclaim.return_value = []
     monkeypatch.setattr(stream_client_module, "_redis_stream_client", client)
     return client
 
@@ -83,7 +95,23 @@ def _script_reads(redis_stream: AsyncMock, reads: list[object]) -> None:
     redis_stream.read_from.side_effect = read_from
 
 
-async def _run(redis_stream: AsyncMock, reads: list[object]) -> AsyncMock:
+def _script_reclaims(redis_stream: AsyncMock, *reclaims: object) -> None:
+    """Answer each autoclaim() with the next of reclaims (messages or an exception to raise),
+    then with nothing."""
+    remaining = iter(reclaims)
+
+    async def autoclaim(*_args: object, **_kwargs: object) -> object:
+        result = next(remaining, [])
+        if isinstance(result, BaseException):
+            raise result
+        return list(result)  # type: ignore[call-overload]
+
+    redis_stream.autoclaim.side_effect = autoclaim
+
+
+async def _run(
+    redis_stream: AsyncMock, reads: list[object], redis_config: RedisConfig = REDIS_CONFIG
+) -> AsyncMock:
     """Run start() over the scripted reads until the script cancels it. Returns the patched
     asyncio.sleep, so its awaits can be checked."""
     _script_reads(redis_stream, reads)
@@ -91,12 +119,18 @@ async def _run(redis_stream: AsyncMock, reads: list[object]) -> AsyncMock:
         mock.patch("asyncio.sleep", new=AsyncMock()) as sleep,
         pytest.raises(asyncio.CancelledError),
     ):
-        await ScoreCacheConsumer(CONFIG, REDIS_CONFIG).start()
+        await ScoreCacheConsumer(CONFIG, redis_config).start()
     return sleep
 
 
 def _ack_call(*messages: StreamMessage) -> object:
     return mock.call("stream:event_scored", "sapi-cache", *(message.id for message in messages))
+
+
+def _dead_letter_call(message: StreamMessage, reason: str) -> object:
+    return mock.call(
+        message, "stream:event_scored", "sapi-cache", "stream:cache_dead_letter", reason
+    )
 
 
 async def start_success(redis_stream, service):
@@ -112,6 +146,9 @@ async def start_success(redis_stream, service):
     )
     service.build_new_version.assert_awaited_once_with([ID_A, ID_B])
     assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_A, MESSAGE_B, MESSAGE_A2)]
+    # The first sweep waits one claim timeout.
+    redis_stream.autoclaim.assert_not_awaited()
+    redis_stream.dead_letter.assert_not_awaited()
     sleep.assert_not_awaited()
 
 
@@ -144,25 +181,140 @@ async def start_nothing_to_read(redis_stream, service):
     redis_stream.ack.assert_not_awaited()
 
 
-@pytest.mark.parametrize("fields", INVALID_FIELDS)
-async def start_invalid_event_id(redis_stream, service, fields):
-    """A message without a valid event_id is left out of the build and left un-ACKed; the rest
-    of its batch is built and ACKed."""
-    invalid = StreamMessage(id="5-0", fields=fields)
+@pytest.mark.parametrize("fields", MALFORMED_FIELDS)
+async def start_malformed_message(redis_stream, service, fields):
+    """A malformed message is dead-lettered and left out of the build; the rest of its batch is
+    built and ACKed."""
+    malformed = StreamMessage(id="5-0", fields=fields)
 
-    await _run(redis_stream, [[invalid, MESSAGE_A], IDLE])
+    await _run(redis_stream, [[malformed, MESSAGE_A], IDLE])
 
+    assert redis_stream.dead_letter.await_args_list == [_dead_letter_call(malformed, "malformed")]
     service.build_new_version.assert_awaited_once_with([ID_A])
     assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_A)]
 
 
-@pytest.mark.parametrize("fields", INVALID_FIELDS)
-async def start_only_invalid_event_ids(redis_stream, service, fields):
-    """A batch with no valid event_id builds nothing and ACKs nothing."""
-    await _run(redis_stream, [[StreamMessage(id="5-0", fields=fields)], IDLE])
+@pytest.mark.parametrize("fields", MALFORMED_FIELDS)
+async def start_only_malformed_messages(redis_stream, service, fields):
+    """A batch of only malformed messages dead-letters them and builds nothing."""
+    malformed = StreamMessage(id="5-0", fields=fields)
 
+    await _run(redis_stream, [[malformed], IDLE])
+
+    assert redis_stream.dead_letter.await_args_list == [_dead_letter_call(malformed, "malformed")]
     service.build_new_version.assert_not_awaited()
     redis_stream.ack.assert_not_awaited()
+
+
+async def start_dead_letter_failed(redis_stream, service):
+    """A malformed message whose dead-lettering fails is left un-ACKed; the rest of its batch is
+    built and ACKed."""
+    malformed = StreamMessage(id="5-0", fields={"v": "1"})
+    redis_stream.dead_letter.side_effect = RuntimeError("bug")
+
+    sleep = await _run(redis_stream, [[malformed, MESSAGE_A], IDLE])
+
+    assert redis_stream.dead_letter.await_args_list == [_dead_letter_call(malformed, "malformed")]
+    service.build_new_version.assert_awaited_once_with([ID_A])
+    assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_A)]
+    sleep.assert_not_awaited()
+
+
+async def start_dead_letter_redis_unreachable(redis_stream, service):
+    """An unreachable stream Redis while dead-lettering drops the batch, waits the reconnect
+    interval, and reading goes on."""
+    malformed = StreamMessage(id="5-0", fields={"v": "1"})
+    redis_stream.dead_letter.side_effect = redis.exceptions.ConnectionError("refused")
+
+    sleep = await _run(redis_stream, [[malformed, MESSAGE_A], IDLE, [MESSAGE_B], IDLE])
+
+    assert redis_stream.dead_letter.await_args_list == [_dead_letter_call(malformed, "malformed")]
+    sleep.assert_awaited_once_with(3)
+    service.build_new_version.assert_awaited_once_with([ID_B])
+    assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_B)]
+
+
+async def start_reclaims_pending(redis_stream, service):
+    """Once the claim timeout has passed, the pending messages are reclaimed and built together
+    with the batch read after them, in one build and one ACK."""
+    _script_reclaims(redis_stream, [RECLAIMED_A])
+
+    await _run(redis_stream, [IDLE, [MESSAGE_B], IDLE], REDIS_CONFIG_SHORT_CLAIM)
+
+    assert redis_stream.autoclaim.await_args_list[0] == mock.call(
+        "stream:event_scored", "sapi-cache", "pod-1", min_idle_ms=40, count=100
+    )
+    assert all(
+        call == redis_stream.autoclaim.await_args_list[0]
+        for call in redis_stream.autoclaim.await_args_list
+    )
+    service.build_new_version.assert_awaited_once_with([ID_A, ID_B])
+    assert redis_stream.ack.await_args_list == [_ack_call(RECLAIMED_A, MESSAGE_B)]
+    redis_stream.dead_letter.assert_not_awaited()
+
+
+async def start_reclaims_without_new_messages(redis_stream, service):
+    """Reclaimed messages are built even when nothing new arrives."""
+    _script_reclaims(redis_stream, [RECLAIMED_A])
+
+    await _run(redis_stream, [IDLE, IDLE], REDIS_CONFIG_SHORT_CLAIM)
+
+    service.build_new_version.assert_awaited_once_with([ID_A])
+    assert redis_stream.ack.await_args_list == [_ack_call(RECLAIMED_A)]
+    redis_stream.dead_letter.assert_not_awaited()
+
+
+async def start_reclaimed_retries_exhausted(redis_stream, service):
+    """A reclaimed message at the retry limit is dead-lettered unbuilt; the rest of the batch is
+    built and ACKed."""
+    exhausted = ReclaimedMessage(id="1-0", fields=MESSAGE_A.fields, delivery_count=3)
+    _script_reclaims(redis_stream, [exhausted])
+
+    sleep = await _run(redis_stream, [IDLE, [MESSAGE_B], IDLE], REDIS_CONFIG_SHORT_CLAIM)
+
+    assert redis_stream.dead_letter.await_args_list == [
+        _dead_letter_call(exhausted, "retries_exhausted")
+    ]
+    service.build_new_version.assert_awaited_once_with([ID_B])
+    assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_B)]
+    sleep.assert_not_awaited()
+
+
+async def start_reclaimed_malformed(redis_stream, service):
+    """A malformed reclaimed message is dead-lettered as malformed, even at the retry limit."""
+    malformed = ReclaimedMessage(id="5-0", fields={"v": "1"}, delivery_count=3)
+    _script_reclaims(redis_stream, [malformed])
+
+    sleep = await _run(redis_stream, [IDLE, [MESSAGE_B], IDLE], REDIS_CONFIG_SHORT_CLAIM)
+
+    assert redis_stream.dead_letter.await_args_list == [_dead_letter_call(malformed, "malformed")]
+    service.build_new_version.assert_awaited_once_with([ID_B])
+    assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_B)]
+    sleep.assert_not_awaited()
+
+
+async def start_reclaim_sweep_failed(redis_stream, service):
+    """A failed sweep doesn't stop the batch read after it from being built."""
+    _script_reclaims(redis_stream, RuntimeError("bug"))
+
+    sleep = await _run(redis_stream, [IDLE, [MESSAGE_B], IDLE], REDIS_CONFIG_SHORT_CLAIM)
+
+    redis_stream.autoclaim.assert_awaited()
+    service.build_new_version.assert_awaited_once_with([ID_B])
+    assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_B)]
+    sleep.assert_not_awaited()
+
+
+async def start_reclaim_redis_unreachable(redis_stream, service):
+    """An unreachable stream Redis during the sweep waits the reconnect interval, and reading
+    goes on."""
+    _script_reclaims(redis_stream, redis.exceptions.ConnectionError("refused"))
+
+    sleep = await _run(redis_stream, [IDLE, [MESSAGE_B], IDLE], REDIS_CONFIG_SHORT_CLAIM)
+
+    sleep.assert_awaited_once_with(3)
+    service.build_new_version.assert_awaited_once_with([ID_B])
+    assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_B)]
 
 
 @pytest.mark.parametrize(
