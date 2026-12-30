@@ -25,6 +25,10 @@ class RedisStateClient:
         value: int = await self._client.incr(key)
         return value
 
+    async def delete(self, *keys: str) -> None:
+        """Remove every given key, ignoring the ones that do not exist."""
+        await self._client.delete(*keys)
+
     async def mget(self, keys: list[str]) -> list[str | None]:
         """Return the value at each key in one atomic read, in order, None for a missing key."""
         values: list[str | None] = await self._client.mget(keys)

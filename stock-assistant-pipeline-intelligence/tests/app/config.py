@@ -86,6 +86,7 @@ def load_config_defaults():
     assert config.score_cache.top_k_default == 20
     assert config.score_cache.batch_timeout_ms == 5000
     assert config.score_cache.max_retry == 3
+    assert config.score_cache.orphan_cleanup_interval_s == 3600
     assert config.score_cache.consumer_name == "sapi-cache-1"
 
 
@@ -98,6 +99,7 @@ def load_config_overrides(monkeypatch):
     monkeypatch.setenv("TOP_K_DEFAULT", "10")
     monkeypatch.setenv("CACHE_BATCH_TIMEOUT_MS", "800")
     monkeypatch.setenv("CACHE_MAX_RETRY", "4")
+    monkeypatch.setenv("CACHE_ORPHAN_CLEANUP_INTERVAL_S", "120")
     monkeypatch.setenv("DB_CLOSE_TIMEOUT_S", "3")
     monkeypatch.setenv("DB_WRITE_MAX_RETRY", "5")
     monkeypatch.setenv("DB_RETRY_BASE_WAIT_MS", "50")
@@ -195,6 +197,7 @@ def load_config_overrides(monkeypatch):
     assert config.score_cache.top_k_default == 10
     assert config.score_cache.batch_timeout_ms == 800
     assert config.score_cache.max_retry == 4
+    assert config.score_cache.orphan_cleanup_interval_s == 120
     assert config.score_cache.consumer_name == "sapi-pod-7"
 
 

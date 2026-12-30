@@ -49,6 +49,14 @@ async def incr_success(redis_mock):
     redis_mock.incr.assert_awaited_once_with("morning_brief:version_counter")
 
 
+async def delete_success(redis_mock):
+    redis_mock.delete = AsyncMock(return_value=2)
+
+    await RedisStateClient(redis_mock).delete("morning_brief:v3", "morning_brief:v4")
+
+    redis_mock.delete.assert_awaited_once_with("morning_brief:v3", "morning_brief:v4")
+
+
 async def mget_success(redis_mock):
     redis_mock.mget = AsyncMock(return_value=["7", None])
 

@@ -11,10 +11,13 @@ from app.redis.state_client import get_redis_state_client
 _VERSION_COUNTER_KEY = "morning_brief:version_counter"
 _CURRENT_VERSION_KEY = "morning_brief:current_version"
 _LAST_UPDATED_KEY = "morning_brief:last_updated"
+_VERSION_KEY_PREFIX = "morning_brief:v"
+# A digit right after "v", so the version counter never matches.
+_VERSION_KEY_PATTERN = f"{_VERSION_KEY_PREFIX}[0-9]*"
 
 
 def _get_version_key(version: int) -> str:
-    return f"morning_brief:v{version}"
+    return f"{_VERSION_KEY_PREFIX}{version}"
 
 
 def _build_unavailable_error(exc: Exception) -> ServiceUnavailableError:
@@ -92,6 +95,29 @@ class ScoreCacheStore:
 
         try:
             await self._state_client.multi_exec(queue_write)
+        except REDIS_UNREACHABLE as exc:
+            raise _build_unavailable_error(exc) from exc
+
+    async def scan_orphaned_versions(self, current_version: int) -> list[int]:
+        """
+        Return every stored version older than current_version.
+        Error raised when Redis is unreachable.
+        """
+        try:
+            keys = await self._state_client.scan(_VERSION_KEY_PATTERN)
+        except REDIS_UNREACHABLE as exc:
+            raise _build_unavailable_error(exc) from exc
+        versions = [int(key.removeprefix(_VERSION_KEY_PREFIX)) for key in keys]
+        # A version at or above the one read may have become current since.
+        return [version for version in versions if version < current_version]
+
+    async def delete_cache_versions(self, versions: list[int]) -> None:
+        """
+        Remove the given versions.
+        Error raised when Redis is unreachable.
+        """
+        try:
+            await self._state_client.delete(*[_get_version_key(version) for version in versions])
         except REDIS_UNREACHABLE as exc:
             raise _build_unavailable_error(exc) from exc
 

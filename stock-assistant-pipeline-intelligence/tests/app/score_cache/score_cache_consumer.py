@@ -22,6 +22,7 @@ pytestmark = [pytest.mark.timeout(5)]
 CONFIG = ScoreCacheConfig(
     batch_timeout_ms=50,
     max_retry=3,
+    orphan_cleanup_interval_s=3600,
     noise_filter_threshold=3.0,
     recency_decay_lambda=0.1,
     retention_days=90,
@@ -112,13 +113,10 @@ def _script_reclaims(redis_stream: AsyncMock, *reclaims: object) -> None:
 async def _run(
     redis_stream: AsyncMock, reads: list[object], redis_config: RedisConfig = REDIS_CONFIG
 ) -> AsyncMock:
-    """Run start() over the scripted reads until the script cancels it. Returns the patched
-    asyncio.sleep, so its awaits can be checked."""
+    """Run start() over the scripted reads until the script cancels the consumer loop. Returns
+    the patched asyncio.sleep, so its awaits can be checked."""
     _script_reads(redis_stream, reads)
-    with (
-        mock.patch("asyncio.sleep", new=AsyncMock()) as sleep,
-        pytest.raises(asyncio.CancelledError),
-    ):
+    with mock.patch("asyncio.sleep", new=AsyncMock()) as sleep:
         await ScoreCacheConsumer(CONFIG, redis_config).start()
     return sleep
 
@@ -146,6 +144,7 @@ async def start_success(redis_stream, service):
     )
     service.build_new_version.assert_awaited_once_with([ID_A, ID_B])
     assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_A, MESSAGE_B, MESSAGE_A2)]
+    service.orphan_cleanup_loop.assert_awaited_once_with()
     # The first sweep waits one claim timeout.
     redis_stream.autoclaim.assert_not_awaited()
     redis_stream.dead_letter.assert_not_awaited()
@@ -365,3 +364,63 @@ async def start_ack_redis_unreachable(redis_stream, service):
     sleep.assert_awaited_once_with(3)
     assert service.build_new_version.await_args_list == [mock.call([ID_A]), mock.call([ID_B])]
     assert redis_stream.ack.await_args_list == [_ack_call(MESSAGE_A), _ack_call(MESSAGE_B)]
+
+
+async def start_loop_failure_stops_layer(redis_stream, service):
+    """An unexpected error in one loop stops the other one, and start() raises it."""
+    error = redis.exceptions.ResponseError("WRONGTYPE")
+    cleaning = asyncio.Event()
+    stopped: list[str] = []
+
+    async def clean_up() -> None:
+        cleaning.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append("orphan_cleanup_loop")
+
+    async def read(*_args: object, **_kwargs: object) -> list[StreamMessage]:
+        await cleaning.wait()
+        raise error
+
+    service.orphan_cleanup_loop.side_effect = clean_up
+    redis_stream.read_from.side_effect = read
+    with pytest.raises(ExceptionGroup) as raised:
+        await ScoreCacheConsumer(CONFIG, REDIS_CONFIG).start()
+
+    assert raised.value.exceptions == (error,)
+    assert stopped == ["orphan_cleanup_loop"]
+    service.build_new_version.assert_not_awaited()
+
+
+async def start_cancelled(redis_stream, service):
+    """Cancelling start() stops both loops."""
+    reading = asyncio.Event()
+    cleaning = asyncio.Event()
+    stopped: list[str] = []
+
+    async def read(*_args: object, **_kwargs: object) -> list[StreamMessage]:
+        reading.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append("consumer_loop")
+        return []
+
+    async def clean_up() -> None:
+        cleaning.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append("orphan_cleanup_loop")
+
+    service.orphan_cleanup_loop.side_effect = clean_up
+    redis_stream.read_from.side_effect = read
+    task = asyncio.create_task(ScoreCacheConsumer(CONFIG, REDIS_CONFIG).start())
+    await reading.wait()
+    await cleaning.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert sorted(stopped) == ["consumer_loop", "orphan_cleanup_loop"]

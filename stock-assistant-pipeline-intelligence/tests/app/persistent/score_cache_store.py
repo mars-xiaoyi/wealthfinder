@@ -74,6 +74,28 @@ async def read_cache_version_missing(state_client):
     assert await ScoreCacheStore().read_cache_version(7) is None
 
 
+async def scan_orphaned_versions_success(state_client):
+    """Only versions below the one given are returned."""
+    state_client.scan.return_value = [
+        "morning_brief:v3",
+        "morning_brief:v12",
+        "morning_brief:v5",
+        "morning_brief:v1",
+        "morning_brief:v7",
+    ]
+
+    versions = await ScoreCacheStore().scan_orphaned_versions(5)
+
+    assert sorted(versions) == [1, 3]
+    state_client.scan.assert_awaited_once_with("morning_brief:v[0-9]*")
+
+
+async def scan_orphaned_versions_none_older(state_client):
+    state_client.scan.return_value = ["morning_brief:v5"]
+
+    assert await ScoreCacheStore().scan_orphaned_versions(5) == []
+
+
 @pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
 @pytest.mark.parametrize(
     "read",
@@ -81,12 +103,14 @@ async def read_cache_version_missing(state_client):
         pytest.param(lambda store: store.get_current_version(), id="get_current_version"),
         pytest.param(lambda store: store.get_current_pointer(), id="get_current_pointer"),
         pytest.param(lambda store: store.read_cache_version(7), id="read_cache_version"),
+        pytest.param(lambda store: store.scan_orphaned_versions(7), id="scan_orphaned_versions"),
     ],
 )
 async def score_cache_store_read_redis_unreachable(state_client, read, error):
     """Every read reports an unreachable Redis as a SAPI error, whichever command it sends."""
     state_client.get.side_effect = error
     state_client.mget.side_effect = error
+    state_client.scan.side_effect = error
 
     with pytest.raises(ServiceUnavailableError) as exc_info:
         await read(ScoreCacheStore())
@@ -145,6 +169,24 @@ async def write_cache_version_redis_unreachable(state_client, error):
 
     with pytest.raises(ServiceUnavailableError) as exc_info:
         await ScoreCacheStore().write_cache_version(8, "[]", UPDATED_AT, 7)
+
+    assert exc_info.value.error_code == "COMMON-5001"
+    assert exc_info.value.category is ErrorCategory.REDIS
+    assert exc_info.value.__cause__ is error
+
+
+async def delete_cache_versions_success(state_client):
+    await ScoreCacheStore().delete_cache_versions([3, 4])
+
+    state_client.delete.assert_awaited_once_with("morning_brief:v3", "morning_brief:v4")
+
+
+@pytest.mark.parametrize("error", REDIS_UNREACHABLE_ERRORS)
+async def delete_cache_versions_redis_unreachable(state_client, error):
+    state_client.delete.side_effect = error
+
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        await ScoreCacheStore().delete_cache_versions([3, 4])
 
     assert exc_info.value.error_code == "COMMON-5001"
     assert exc_info.value.category is ErrorCategory.REDIS
