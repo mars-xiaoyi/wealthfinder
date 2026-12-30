@@ -882,7 +882,7 @@ This document does not introduce new design — every ticket below implements so
 
 **Status:** Created
 **Depends on:** Cache: Orphan Cleanup (for the `asyncio.TaskGroup` in `start()`); Entity Analysis: Layer Monitoring & Health (for `_make_monitored()`, `get_layer_tasks`); Aggregation: Layer Monitoring & Health and Scoring: Layer Monitoring & Health (so `layers.aggregation` and `layers.scoring` are already real)
-**Scope:** Register the Cache layer's Task for auto-restart and report its real liveness in `GET /v1/health` — the last layer, so `healthy` becomes reachable (impl.md §15.2, §16).
+**Scope:** Register the Cache layer's Task for auto-restart, so after a crash `layers.cache` in `GET /v1/health` returns to `ok` and the status to `healthy` without an app restart (impl.md §15.2, §16).
 - `app/main.py`: register `"cache"` with `_make_monitored()`.
 - `app/api/routes/health.py`: `layers.cache` reflects whether its Task is running; no `layers.*` field is hardcoded any more.
 **Acceptance criteria** (per impl.md §15.2, §16; api.md §3.2):
