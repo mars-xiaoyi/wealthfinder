@@ -1,11 +1,17 @@
 import asyncio
+import contextlib
+import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import asyncpg
 import pytest
 import redis.asyncio
+import redis.exceptions
+import structlog
 
 from app import layer_tasks as layer_tasks_module
 from tests.integration.conftest import REFUSED_URL, SUMMARY_SHORT, Infra, ScoreCacheProbe
@@ -16,6 +22,15 @@ REQUEST_TIMEOUT_S = 10
 POLL_INTERVAL_S = 0.05
 CACHE_ENV = {"CACHE_BATCH_TIMEOUT_MS": "200", "NOISE_FILTER_THRESHOLD": "3.0"}
 NEW_SUMMARY_SHORT = "騰訊業績再超預期"
+CLAIM_TIMEOUT_S = 2
+RECLAIM_ENV = {
+    **CACHE_ENV,
+    "CACHE_BATCH_TIMEOUT_MS": "500",
+    "STREAM_CLAIM_TIMEOUT_MS": "2000",
+    "CACHE_MAX_RETRY": "3",
+}
+# Enough retries that an outage of a few claim timeouts can't use them up.
+MANY_RETRIES_ENV = {**RECLAIM_ENV, "CACHE_MAX_RETRY": "20"}
 
 
 class ScoredStreamProbe:
@@ -32,6 +47,35 @@ class ScoredStreamProbe:
                 pipe.xadd("stream:event_scored", {"event_id": str(event_id), "v": "1"})
             message_ids: list[str] = await pipe.execute()
         return message_ids
+
+    async def add_fields(self, fields: dict[str, str]) -> str:
+        """XADD a stream:event_scored message with exactly these fields; returns its id."""
+        message_id: str = await self._stream.xadd("stream:event_scored", fields)
+        return message_id
+
+    async def hold_as_ghost(self, *messages: dict[str, str]) -> list[str]:
+        """XADD messages and read them as consumer ghost, so they are left pending the way a
+        consumer that died would leave them (delivery count 1). Call before the app starts.
+        Returns their stream ids."""
+        with contextlib.suppress(redis.exceptions.ResponseError):  # the group already exists
+            await self._stream.xgroup_create(
+                "stream:event_scored", "sapi-cache", id="0", mkstream=True
+            )
+        message_ids = [await self.add_fields(fields) for fields in messages]
+        await self._stream.xreadgroup("sapi-cache", "ghost", {"stream:event_scored": ">"})
+        return message_ids
+
+    async def dead_letters(self) -> list[dict[str, str]]:
+        """The fields of every stream:cache_dead_letter entry, oldest first."""
+        entries = await self._stream.xrange("stream:cache_dead_letter")
+        return [fields for _id, fields in entries]
+
+    async def delivery_counts(self) -> dict[str, int]:
+        """{stream id: delivery count} of the sapi-cache group's un-ACKed messages."""
+        entries = await self._stream.xpending_range(
+            "stream:event_scored", "sapi-cache", min="-", max="+", count=1000
+        )
+        return {entry["message_id"]: entry["times_delivered"] for entry in entries}
 
     async def pending_ids(self) -> list[str]:
         """The ids of the sapi-cache group's un-ACKed messages, oldest first."""
@@ -309,3 +353,156 @@ async def start_no_version_full_build(start_app, hkex_urls, cache_probe, scored_
     assert _ids(await cache_probe.version(1)) == [str(e1), str(e2), str(e3)]
     assert pending == [e1_message]
     assert e2_message not in pending
+
+
+def _dead_lettered(logs: list[MutableMapping[str, Any]]) -> list[tuple[object, ...]]:
+    """(log_level, message_id, delivery_count, reason) of each Cache dead-letter record."""
+    return [
+        (log["log_level"], log["message_id"], log["delivery_count"], log["reason"])
+        for log in logs
+        if log["event"] == "message_dead_lettered"
+        and log["dead_letter_stream"] == "stream:cache_dead_letter"
+    ]
+
+
+def _assert_dead_letter(
+    fields: dict[str, str],
+    message_id: str,
+    original: dict[str, str],
+    delivery_count: int,
+    not_before: datetime,
+) -> None:
+    """fields is the dead-letter entry for message_id, whose original fields were original,
+    written no earlier than not_before."""
+    assert set(fields) == {"message_id", "fields", "delivery_count", "failed_at", "v"}
+    assert fields["message_id"] == message_id
+    assert json.loads(fields["fields"]) == original
+    assert fields["delivery_count"] == str(delivery_count)
+    assert fields["v"] == "1"
+    failed_at = datetime.fromisoformat(fields["failed_at"])
+    assert failed_at.tzinfo == UTC
+    assert not_before <= failed_at <= datetime.now(UTC)
+
+
+async def start_failed_batch_reclaimed(start_app, hkex_urls, cache_probe, scored_stream, infra):
+    """A batch whose build fails (here Postgres down) stays pending and is reclaimed every claim
+    timeout; once Postgres is back the same message is built, in one new version, and ACKed
+    without being dead-lettered."""
+    hkex_urls(every=REFUSED_URL)
+
+    async with start_app(**MANY_RETRIES_ENV):
+        assert await cache_probe.version(1) == []
+        (e1,) = await cache_probe.seed(6.0)
+        infra.postgres.stop()
+        (e1_message,) = await scored_stream.publish(e1)
+
+        async def reclaimed() -> bool:
+            return (await scored_stream.delivery_counts()).get(e1_message, 0) >= 2
+
+        await _wait_for(reclaimed, 15)
+        current_while_down = await cache_probe.get("morning_brief:current_version")
+        infra.postgres.restore()
+        await _wait_current_version(cache_probe, 2, CLAIM_TIMEOUT_S + 0.5 + 3)
+        # Longer than a claim timeout: no other build follows.
+        await asyncio.sleep(CLAIM_TIMEOUT_S + 0.5)
+        cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+        pending = await scored_stream.pending_ids()
+
+    assert current_while_down == "1"
+    assert await cache_probe.get("morning_brief:current_version") == "2"
+    assert await cache_probe.get("morning_brief:version_counter") == "2"
+    # One rebuild is one version, not one per delivery.
+    assert await cache_probe.version_keys() == ["morning_brief:v2"]
+    assert _ids(await cache_probe.version(2)) == [str(e1)]
+    assert pending == []
+    assert await scored_stream.dead_letters() == []
+    assert cache_task_done is False
+
+
+async def start_retries_exhausted_dead_lettered(
+    start_app, hkex_urls, cache_probe, scored_stream, infra
+):
+    """A message whose build keeps failing (here Postgres down) is dead-lettered with its
+    original fields once delivered CACHE_MAX_RETRY times, then ACKed, and is never built; the
+    layer goes on building the next batch."""
+    hkex_urls(every=REFUSED_URL)
+    started = datetime.now(UTC)
+
+    with structlog.testing.capture_logs() as logs:
+        async with start_app(**RECLAIM_ENV):
+            e1, e2 = await cache_probe.seed(6.0, 5.0)
+            infra.postgres.stop()
+            (e1_message,) = await scored_stream.publish(e1)
+
+            async def dead_lettered() -> bool:
+                return bool(await scored_stream.dead_letters())
+
+            await _wait_for(dead_lettered, 5 * (CLAIM_TIMEOUT_S + 0.5))
+            pending_after_dead_letter = await scored_stream.pending_ids()
+            current_while_down = await cache_probe.get("morning_brief:current_version")
+            counter_while_down = await cache_probe.get("morning_brief:version_counter")
+
+            infra.postgres.restore()
+            await scored_stream.publish(e2)
+            await _wait_current_version(cache_probe, 2, 10)
+            cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+
+    [dead_letter] = await scored_stream.dead_letters()
+    _assert_dead_letter(dead_letter, e1_message, {"event_id": str(e1), "v": "1"}, 3, started)
+    assert _dead_lettered(logs) == [("warning", e1_message, 3, "retries_exhausted")]
+    assert pending_after_dead_letter == []
+    assert current_while_down == counter_while_down == "1"
+    assert _ids(await cache_probe.version(2)) == [str(e2)]
+    assert await scored_stream.pending_ids() == []
+    assert cache_task_done is False
+
+
+@pytest.mark.parametrize(
+    "reclaimed",
+    [pytest.param(False, id="read_path"), pytest.param(True, id="reclaim_path")],
+)
+async def start_malformed_messages_dead_lettered(
+    start_app, hkex_urls, cache_probe, scored_stream, reclaimed
+):
+    """Messages this layer can never build are dead-lettered with their original fields and
+    ACKed, on either path; the valid message in their batch is built into the next version."""
+    hkex_urls(every=REFUSED_URL)
+    (e1,) = await cache_probe.seed(6.0)
+    malformed = [
+        {"event_id": "not-a-uuid", "v": "1"},
+        {"v": "1"},
+        {"event_id": str(uuid.uuid4())},
+        {"event_id": str(e1), "v": "2"},
+        {"v": "9"},
+    ]
+    valid = {"event_id": str(e1), "v": "1"}
+
+    with structlog.testing.capture_logs() as logs:
+        if reclaimed:
+            held_at = datetime.now(UTC)
+            *malformed_ids, _valid_id = await scored_stream.hold_as_ghost(*malformed, valid)
+            async with start_app(**RECLAIM_ENV):
+                await _wait_current_version(cache_probe, 2, CLAIM_TIMEOUT_S + 0.5 + 3)
+                cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+        else:
+            async with start_app(**RECLAIM_ENV):
+                held_at = datetime.now(UTC)
+                malformed_ids = [await scored_stream.add_fields(fields) for fields in malformed]
+                await scored_stream.add_fields(valid)
+                await _wait_current_version(cache_probe, 2, 5)
+                cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+
+    delivery_count = 2 if reclaimed else 1
+    # A reclaimed message is claimed no earlier than a claim timeout after its last delivery.
+    not_before = held_at + timedelta(seconds=CLAIM_TIMEOUT_S) if reclaimed else held_at
+    dead_letters = await scored_stream.dead_letters()
+    assert len(dead_letters) == len(malformed)
+    for fields, message_id, original in zip(dead_letters, malformed_ids, malformed, strict=True):
+        _assert_dead_letter(fields, message_id, original, delivery_count, not_before)
+    assert _dead_lettered(logs) == [
+        ("warning", message_id, delivery_count, "malformed") for message_id in malformed_ids
+    ]
+    assert await cache_probe.get("morning_brief:version_counter") == "2"
+    assert _ids(await cache_probe.version(2)) == [str(e1)]
+    assert await scored_stream.pending_ids() == []
+    assert cache_task_done is False
