@@ -585,7 +585,7 @@ class ScoreCacheConfig:
     batch_timeout_ms: int                    # env: CACHE_BATCH_TIMEOUT_MS (default 5000)
     max_retry: int                           # env: CACHE_MAX_RETRY
     noise_filter_threshold: float            # env: NOISE_FILTER_THRESHOLD
-    orphan_cleanup_interval_s: int           # env: CACHE_ORPHAN_CLEANUP_INTERVAL_S
+    orphan_cleanup_interval_s: int           # env: CACHE_ORPHAN_CLEANUP_INTERVAL_S (default 3600)
     recency_decay_lambda: float              # env: RECENCY_DECAY_LAMBDA
     top_k_default: int                       # env: TOP_K_DEFAULT
     retention_days: int                      # env: CACHE_RETENTION_DAYS (default 90) — the retention window, `_drop_expired()` (§14.4)
@@ -1526,7 +1526,7 @@ class RedisStateClient:
     async def get(self, key: str) -> Optional[str]: ...
     async def set(self, key: str, value: str) -> None: ...
     async def incr(self, key: str) -> int: ...
-    async def delete(self, key: str) -> None: ...
+    async def delete(self, *keys: str) -> None: ...
     async def exists(self, key: str) -> bool: ...
     async def rename(self, src: str, dst: str) -> None: ...
     async def hget(self, key: str, field: str) -> Optional[str]: ...
@@ -1544,7 +1544,7 @@ class RedisStateClient:
 
 | Method | Wraps | Notes |
 |---|---|---|
-| `get`/`set`/`incr`/`delete`/`exists`/`rename` | `GET`/`SET`/`INCR`/`DEL`/`EXISTS`/`RENAME` | — |
+| `get`/`set`/`incr`/`delete`/`exists`/`rename` | `GET`/`SET`/`INCR`/`DEL`/`EXISTS`/`RENAME` | `delete` takes any number of keys, removed in one `DEL` |
 | `mget` | `MGET` | One atomic read of several keys, in order; `None` for a missing key |
 | `hget`/`hgetall`/`hmget`/`hlen` | `HGET`/`HGETALL`/`HMGET`/`HLEN` | `hgetall` returns `None` if the key doesn't exist (vs. redis-py's empty-dict default) so callers can distinguish "no such key" from "empty hash" |
 | `scan(pattern)` | `SCAN` (cursor loop, collected) | Returns the full matching key list, each key once (SCAN may return a key more than once) — every current caller (§12.5, §10.4) consumes the whole result anyway, so there's no streaming/cursor-exposing variant |
@@ -3426,8 +3426,8 @@ class ScoreCacheStore:
             return None
         return ScoreCachePointer(version=int(version_raw), last_updated=datetime.fromisoformat(updated_raw))
 
-    async def scan_orphaned_versions(self, current_version: int) -> list[str]:
-        """Version keys strictly older than current_version — feeds the periodic orphan
+    async def scan_orphaned_versions(self, current_version: int) -> list[int]:
+        """Version numbers strictly older than current_version — feeds the periodic orphan
         cleanup coroutine (§14.6, system-design.md §12.1). Two guards:
         - the pattern requires a digit after "v", so morning_brief:version_counter (which
           morning_brief:v* would also match) is never returned;
@@ -3436,7 +3436,13 @@ class ScoreCacheStore:
           versions only increase, so anything at or above the value read may be current
           and is left for a later sweep."""
         keys = await self._state_client.scan("morning_brief:v[0-9]*")
-        return [k for k in keys if int(k.removeprefix("morning_brief:v")) < current_version]
+        versions = [int(k.removeprefix("morning_brief:v")) for k in keys]
+        return [v for v in versions if v < current_version]
+
+    async def delete_cache_versions(self, versions: list[int]) -> None:
+        """DEL every morning_brief:v{version} in one command — the orphan cleanup's delete
+        (§14.6), so the key names stay in this class."""
+        await self._state_client.delete(*[_version_key(v) for v in versions])
 ```
 
 `ScoreCacheStore` is process-wide infrastructure (built on `RedisStateClient`, no constructor args of its own) — module-level singleton + getter (§5.1), same shape as `EventAggregationStore` (§12.5):
@@ -5263,8 +5269,9 @@ def _to_cache_record(event: Event, score: EventScore, final_base_rule_score: flo
 ```
 Purpose : while True: await asyncio.sleep(CACHE_ORPHAN_CLEANUP_INTERVAL_S);
           try: current_version = score_cache_store.get_current_version() (skip the sweep if None);
-          score_cache_store.scan_orphaned_versions(current_version) — only versions older than
-          that, never the counter (§10.4) — and delete every key returned.
+          versions = score_cache_store.scan_orphaned_versions(current_version) — only versions
+          older than that, never the counter (§10.4); if any, delete_cache_versions(versions)
+          and log info with the deleted versions and current_version (no log for an idle sweep).
           Covers a crash before write_cache_version()'s atomic pipeline runs, or an old
           version left behind if an earlier delete failed under a partial Redis outage.
           except Exception: log warning orphan_cleanup_sweep_failed with exc_info, do not
