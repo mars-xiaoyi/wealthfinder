@@ -180,6 +180,36 @@ async def unhandled_task_errors():
     return reports
 
 
+async def get_health_success(layer_tasks, db, redis_stream, redis_state):
+    """Everything up, the list loaded and every layer running: healthy."""
+    running = [asyncio.create_task(_hang_forever()) for _ in range(3)]
+    layer_tasks["aggregation"], layer_tasks["scoring"], layer_tasks["cache"] = running
+    response = Response()
+
+    try:
+        body = await health.get_health(response)
+    finally:
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+    assert response.status_code == 200
+    assert body.status is HealthStatus.HEALTHY
+    assert body.database is ComponentStatus.OK
+    assert body.redis_stream is ComponentStatus.OK
+    assert body.redis_state is ComponentStatus.OK
+    assert body.hk_stock_list is HKStockListStatus.OK
+    assert body.layers == LayerStatus(
+        entity_analysis=ComponentStatus.OK,
+        aggregation=ComponentStatus.OK,
+        scoring=ComponentStatus.OK,
+        cache=ComponentStatus.OK,
+    )
+    db.fetch_one.assert_awaited_once_with("SELECT 1")
+    redis_stream.ping.assert_awaited_once()
+    redis_state.ping.assert_awaited_once()
+
+
 async def get_health_hk_stock_list_ready(db, redis_stream, redis_state):
     """Everything up and the list loaded: degraded, because only Entity Analysis is
     registered."""

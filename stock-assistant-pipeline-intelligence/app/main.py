@@ -146,7 +146,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             Layer.AGGREGATION, aggregation_consumer.start
         )
         layer_tasks[Layer.SCORING] = _make_monitored(Layer.SCORING, scoring_consumer.start)
-        layer_tasks[Layer.CACHE] = asyncio.create_task(score_cache_consumer.start())
+        layer_tasks[Layer.CACHE] = _make_monitored(Layer.CACHE, score_cache_consumer.start)
         register_layer_tasks(layer_tasks)
 
         async def _cancel_layer_tasks() -> None:
