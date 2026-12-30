@@ -44,11 +44,13 @@ class ScoreCacheConsumer:
         self._claim_timeout_ms = redis_config.stream_claim_timeout_ms
 
     async def start(self) -> None:
-        """Consume stream:event_scored until cancelled."""
+        """Consume stream:event_scored and clean up orphaned cache versions until cancelled."""
         await self._redis_stream.create_group_if_not_exists(
             EventScoredStream.NAME, EventScoredStream.CONSUMER_GROUP
         )
-        await self._consumer_loop()
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._consumer_loop())
+            group.create_task(self._service.orphan_cleanup_loop())
 
     async def _consumer_loop(self) -> None:
         """Build from each batch until cancelled, riding out periods when the stream Redis is

@@ -506,3 +506,170 @@ async def start_malformed_messages_dead_lettered(
     assert _ids(await cache_probe.version(2)) == [str(e1)]
     assert await scored_stream.pending_ids() == []
     assert cache_task_done is False
+
+
+ORPHAN_ENV = {
+    **CACHE_ENV,
+    "CACHE_ORPHAN_CLEANUP_INTERVAL_S": "1",
+    "STREAM_CLAIM_TIMEOUT_MS": "60000",
+}
+SWEEP_INTERVAL_S = 1
+# Reads the pointer and whether its version exists, in one atomic step: {} with no pointer,
+# {version} when the version is missing, {version, 1} when it exists.
+READ_LIVE_VERSION_LUA = """
+local version = redis.call('GET', KEYS[1])
+if not version then return {} end
+if redis.call('EXISTS', 'morning_brief:v' .. version) == 0 then return {version} end
+return {version, 1}
+"""
+
+
+async def _plant(state: redis.asyncio.Redis, current: int, counter: int, *orphans: int) -> None:
+    """Write a cache the way builds leave it, with version current live and the given older or
+    newer versions left behind."""
+    await state.mset(
+        {
+            "morning_brief:current_version": str(current),
+            "morning_brief:last_updated": datetime.now(UTC).isoformat(),
+            "morning_brief:version_counter": str(counter),
+            f"morning_brief:v{current}": "[]",
+            **{f"morning_brief:v{version}": "[]" for version in orphans},
+        }
+    )
+
+
+async def _wait_gone(probe: ScoreCacheProbe, keys: list[str], timeout_s: float) -> None:
+    async def gone() -> bool:
+        return all([await probe.get(key) is None for key in keys])
+
+    await _wait_for(gone, timeout_s)
+
+
+async def start_orphaned_versions_deleted(
+    start_app, hkex_urls, cache_probe, scored_stream, state_redis
+):
+    """The versions older than the current one are deleted; the current version, its pointer,
+    the counter and keys that aren't versions are left as they were, so the next build carries
+    on from the counter."""
+    hkex_urls(every=REFUSED_URL)
+    await _plant(state_redis, 5, 5, 1, 2, 3, 4)
+    await state_redis.mset({"morning_brief:vabc": "kept", "other:v1": "kept"})
+    kept = ["morning_brief:current_version", "morning_brief:last_updated", "morning_brief:v5"]
+    before = {key: await cache_probe.get(key) for key in kept}
+
+    async with start_app(**ORPHAN_ENV):
+        await _wait_gone(cache_probe, [f"morning_brief:v{v}" for v in range(1, 5)], 5)
+        after = {key: await cache_probe.get(key) for key in kept}
+        counter_after_sweep = await cache_probe.get("morning_brief:version_counter")
+        (e1,) = await cache_probe.seed(5.0)
+        await scored_stream.publish(e1)
+        await _wait_current_version(cache_probe, 6, 5)
+        # Longer than a sweep interval.
+        await asyncio.sleep(SWEEP_INTERVAL_S + 0.5)
+        version_keys = await cache_probe.version_keys()
+
+    assert after == before
+    assert counter_after_sweep == "5"
+    assert await cache_probe.get("morning_brief:vabc") == "kept"
+    assert await cache_probe.get("other:v1") == "kept"
+    assert await cache_probe.get("morning_brief:version_counter") == "6"
+    assert version_keys == ["morning_brief:v6"]
+    assert _ids(await cache_probe.version(6)) == [str(e1)]
+
+
+async def start_newer_versions_kept(start_app, hkex_urls, cache_probe, state_redis):
+    """Versions at or above the current one are never deleted; once the pointer has moved past
+    them, the next sweep deletes the ones now older."""
+    hkex_urls(every=REFUSED_URL)
+    await _plant(state_redis, 5, 7, 6, 7)
+
+    async with start_app(**ORPHAN_ENV):
+        # Three sweeps.
+        await asyncio.sleep(3 * SWEEP_INTERVAL_S + 0.5)
+        while_behind = await cache_probe.version_keys()
+        await state_redis.set("morning_brief:current_version", "7")
+        await _wait_gone(cache_probe, ["morning_brief:v5", "morning_brief:v6"], 3)
+        after_move = await cache_probe.version_keys()
+
+    assert while_behind == ["morning_brief:v5", "morning_brief:v6", "morning_brief:v7"]
+    assert after_move == ["morning_brief:v7"]
+    assert await cache_probe.get("morning_brief:version_counter") == "7"
+
+
+async def start_builds_racing_sweeps(start_app, hkex_urls, cache_probe, scored_stream, state_redis):
+    """With builds and sweeps interleaving for 10 s, the current version always exists, and in
+    the end it is the only version left."""
+    hkex_urls(every=REFUSED_URL)
+    missing: list[str] = []
+    reads = 0
+    stop = asyncio.Event()
+
+    async def read_live_version() -> None:
+        nonlocal reads
+        while not stop.is_set():
+            result = await state_redis.eval(
+                READ_LIVE_VERSION_LUA, 1, "morning_brief:current_version"
+            )
+            if len(result) == 1:
+                missing.append(result[0])
+            reads += 1
+
+    async with start_app(**ORPHAN_ENV):
+        reader = asyncio.create_task(read_live_version())
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                (event_id,) = await cache_probe.seed(5.0)
+                await scored_stream.publish(event_id)
+                await asyncio.sleep(0.3)
+
+            async def all_built() -> bool:
+                return await scored_stream.pending_ids() == []
+
+            await _wait_for(all_built, 5)
+            # Longer than a sweep interval.
+            await asyncio.sleep(SWEEP_INTERVAL_S + 0.5)
+        finally:
+            stop.set()
+            await reader
+        current = await cache_probe.get("morning_brief:current_version")
+
+    assert missing == []
+    assert reads > 0
+    assert current is not None
+    # Enough builds that they interleaved with every sweep.
+    assert int(current) > 10
+    assert await cache_probe.get("morning_brief:version_counter") == current
+    assert await cache_probe.version_keys() == [f"morning_brief:v{current}"]
+
+
+async def start_orphan_cleanup_state_redis_down(
+    start_app, hkex_urls, cache_probe, scored_stream, state_redis, infra
+):
+    """With the state Redis down, each sweep fails and the layer keeps running; once it is back
+    the next sweep deletes the orphan, and a new score is built."""
+    hkex_urls(every=REFUSED_URL)
+    await _plant(state_redis, 5, 5)
+
+    with structlog.testing.capture_logs() as logs:
+        async with start_app(**ORPHAN_ENV):
+            infra.redis_state.stop()
+            # Two sweeps.
+            await asyncio.sleep(2 * SWEEP_INTERVAL_S + 0.5)
+            cache_task_done_while_down = layer_tasks_module.get_layer_tasks()["cache"].done()
+            infra.redis_state.restore()
+            # Whatever the restart kept, the same cache plus one orphan.
+            await _plant(state_redis, 5, 5, 1)
+            await _wait_gone(cache_probe, ["morning_brief:v1"], 3)
+            (e1,) = await cache_probe.seed(5.0)
+            await scored_stream.publish(e1)
+            await _wait_current_version(cache_probe, 6, 5)
+            cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+
+    sweep_failures = [log for log in logs if log["event"] == "Cache: orphan cleanup sweep failed"]
+    assert sweep_failures
+    assert all(log["log_level"] == "warning" and log["exc_info"] for log in sweep_failures)
+    assert cache_task_done_while_down is False
+    assert cache_task_done is False
+    assert await cache_probe.version_keys() == ["morning_brief:v6"]
+    assert _ids(await cache_probe.version(6)) == [str(e1)]

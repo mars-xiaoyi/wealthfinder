@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from unittest import mock
@@ -27,6 +28,7 @@ from app.score_cache.score_cache_service import ScoreCacheService
 CONFIG = ScoreCacheConfig(
     batch_timeout_ms=5000,
     max_retry=3,
+    orphan_cleanup_interval_s=3600,
     noise_filter_threshold=3.0,
     recency_decay_lambda=0.1,
     retention_days=90,
@@ -193,6 +195,15 @@ def _stored_record_json(
             "direction": direction,
         },
     }
+
+
+async def _run_cleanup(sweeps: int) -> AsyncMock:
+    """Run orphan_cleanup_loop() for the given number of sweeps, then cancel it at the next
+    wait. Returns the patched asyncio.sleep, so its awaits can be checked."""
+    sleep = AsyncMock(side_effect=[*[None] * sweeps, asyncio.CancelledError()])
+    with mock.patch("asyncio.sleep", new=sleep), pytest.raises(asyncio.CancelledError):
+        await ScoreCacheService(CONFIG).orphan_cleanup_loop()
+    return sleep
 
 
 @pytest.fixture(autouse=True)
@@ -575,6 +586,54 @@ async def build_new_version_write_failed(event_score_repository, current_version
         await ScoreCacheService(CONFIG).build_new_version([E4])
 
     cache_reader.hold_written_version.assert_not_called()
+
+
+async def orphan_cleanup_loop_success(cache_store):
+    """Every interval, the versions older than the current one are deleted."""
+    cache_store.get_current_version.side_effect = [5, 7]
+    cache_store.scan_orphaned_versions.side_effect = [[3, 4], [5, 6]]
+
+    sleep = await _run_cleanup(2)
+
+    assert sleep.await_args_list == [mock.call(3600)] * 3
+    assert cache_store.scan_orphaned_versions.await_args_list == [mock.call(5), mock.call(7)]
+    assert cache_store.delete_cache_versions.await_args_list == [
+        mock.call([3, 4]),
+        mock.call([5, 6]),
+    ]
+
+
+async def orphan_cleanup_loop_no_current_version(cache_store):
+    """Before the first version is built, nothing is scanned or deleted."""
+    await _run_cleanup(1)
+
+    cache_store.scan_orphaned_versions.assert_not_awaited()
+    cache_store.delete_cache_versions.assert_not_awaited()
+
+
+async def orphan_cleanup_loop_no_orphans(cache_store):
+    cache_store.get_current_version.return_value = 5
+    cache_store.scan_orphaned_versions.return_value = []
+
+    await _run_cleanup(1)
+
+    cache_store.scan_orphaned_versions.assert_awaited_once_with(5)
+    cache_store.delete_cache_versions.assert_not_awaited()
+
+
+async def orphan_cleanup_loop_sweep_failed(cache_store):
+    """A failed sweep is retried at the next interval, not raised."""
+    cache_store.get_current_version.return_value = 5
+    cache_store.scan_orphaned_versions.side_effect = [
+        ServiceUnavailableError("Redis state connection error", category=ErrorCategory.REDIS),
+        [3],
+    ]
+
+    sleep = await _run_cleanup(2)
+
+    assert sleep.await_args_list == [mock.call(3600)] * 3
+    assert cache_store.scan_orphaned_versions.await_args_list == [mock.call(5)] * 2
+    cache_store.delete_cache_versions.assert_awaited_once_with([3])
 
 
 def get_score_cache_service_success():

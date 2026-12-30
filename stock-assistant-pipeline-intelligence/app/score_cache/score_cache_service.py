@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 from dataclasses import dataclass
@@ -165,6 +166,32 @@ class ScoreCacheService:
         )
         sorted_records = sorted(merged.values(), key=ranking_key, reverse=True)
         await self._write_new_version(sorted_records, current_version, started)
+
+    async def orphan_cleanup_loop(self) -> None:
+        """Remove the versions older than the current one at every cleanup interval, until
+        cancelled."""
+        while True:
+            await asyncio.sleep(self._config.orphan_cleanup_interval_s)
+            try:
+                await self._delete_orphaned_versions()
+            except Exception:
+                # Retried at the next interval.
+                logger.warning("Cache: orphan cleanup sweep failed", exc_info=True)
+
+    async def _delete_orphaned_versions(self) -> None:
+        """Remove the versions older than the current one, if a version has been built."""
+        current_version = await self._score_cache_store.get_current_version()
+        if current_version is None:
+            return
+        versions = await self._score_cache_store.scan_orphaned_versions(current_version)
+        if not versions:
+            return
+        await self._score_cache_store.delete_cache_versions(versions)
+        logger.info(
+            "Cache: orphaned versions deleted",
+            versions=sorted(versions),
+            cache_version=current_version,
+        )
 
     async def _read_cached_records(self, version: int) -> dict[UUID, ScoreCacheRecord] | None:
         """The version's records with recency as of now, or None if the version doesn't exist

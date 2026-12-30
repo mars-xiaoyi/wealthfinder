@@ -80,6 +80,7 @@ CONFIG = AppConfig(
     score_cache=ScoreCacheConfig(
         batch_timeout_ms=5000,
         max_retry=3,
+        orphan_cleanup_interval_s=3600,
         noise_filter_threshold=3.0,
         recency_decay_lambda=0.1,
         retention_days=90,
