@@ -77,6 +77,16 @@ class ScoredStreamProbe:
         )
         return {entry["message_id"]: entry["times_delivered"] for entry in entries}
 
+    async def destroy_group(self) -> None:
+        await self._stream.xgroup_destroy("stream:event_scored", "sapi-cache")
+
+    async def group_created(self) -> bool:
+        try:
+            groups = await self._stream.xinfo_groups("stream:event_scored")
+        except redis.exceptions.ResponseError:  # the stream does not exist yet
+            return False
+        return [group["name"] for group in groups] == ["sapi-cache"]
+
     async def pending_ids(self) -> list[str]:
         """The ids of the sapi-cache group's un-ACKed messages, oldest first."""
         entries = await self._stream.xpending_range(
@@ -229,6 +239,7 @@ async def start_database_down_fails_batch(start_app, hkex_urls, cache_probe, sco
     hkex_urls(every=REFUSED_URL)
 
     async with start_app(**CACHE_ENV):
+        cache_task = layer_tasks_module.get_layer_tasks()["cache"]
         version_one = await cache_probe.version(1)
         e7, e8 = await cache_probe.seed(5.0, 4.0)
         infra.postgres.stop()
@@ -236,7 +247,8 @@ async def start_database_down_fails_batch(start_app, hkex_urls, cache_probe, sco
         await asyncio.sleep(3)
         current_while_down = await cache_probe.get("morning_brief:current_version")
         pending_while_down = await scored_stream.pending_ids()
-        cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+        assert layer_tasks_module.get_layer_tasks()["cache"] is cache_task
+        assert not cache_task.done()
 
         infra.postgres.restore()
         (e8_message,) = await scored_stream.publish(e8)
@@ -245,7 +257,6 @@ async def start_database_down_fails_batch(start_app, hkex_urls, cache_probe, sco
 
     assert current_while_down == "1"
     assert pending_while_down == [e7_message]
-    assert cache_task_done is False
     assert version_one == []
     # E7 waits for the reclaim; only E8's batch was built.
     assert _ids(await cache_probe.version(2)) == [str(e8)]
@@ -391,6 +402,7 @@ async def start_failed_batch_reclaimed(start_app, hkex_urls, cache_probe, scored
     hkex_urls(every=REFUSED_URL)
 
     async with start_app(**MANY_RETRIES_ENV):
+        cache_task = layer_tasks_module.get_layer_tasks()["cache"]
         assert await cache_probe.version(1) == []
         (e1,) = await cache_probe.seed(6.0)
         infra.postgres.stop()
@@ -405,7 +417,8 @@ async def start_failed_batch_reclaimed(start_app, hkex_urls, cache_probe, scored
         await _wait_current_version(cache_probe, 2, CLAIM_TIMEOUT_S + 0.5 + 3)
         # Longer than a claim timeout: no other build follows.
         await asyncio.sleep(CLAIM_TIMEOUT_S + 0.5)
-        cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+        assert layer_tasks_module.get_layer_tasks()["cache"] is cache_task
+        assert not cache_task.done()
         pending = await scored_stream.pending_ids()
 
     assert current_while_down == "1"
@@ -416,7 +429,6 @@ async def start_failed_batch_reclaimed(start_app, hkex_urls, cache_probe, scored
     assert _ids(await cache_probe.version(2)) == [str(e1)]
     assert pending == []
     assert await scored_stream.dead_letters() == []
-    assert cache_task_done is False
 
 
 async def start_retries_exhausted_dead_lettered(
@@ -430,6 +442,7 @@ async def start_retries_exhausted_dead_lettered(
 
     with structlog.testing.capture_logs() as logs:
         async with start_app(**RECLAIM_ENV):
+            cache_task = layer_tasks_module.get_layer_tasks()["cache"]
             e1, e2 = await cache_probe.seed(6.0, 5.0)
             infra.postgres.stop()
             (e1_message,) = await scored_stream.publish(e1)
@@ -445,7 +458,8 @@ async def start_retries_exhausted_dead_lettered(
             infra.postgres.restore()
             await scored_stream.publish(e2)
             await _wait_current_version(cache_probe, 2, 10)
-            cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+            assert layer_tasks_module.get_layer_tasks()["cache"] is cache_task
+            assert not cache_task.done()
 
     [dead_letter] = await scored_stream.dead_letters()
     _assert_dead_letter(dead_letter, e1_message, {"event_id": str(e1), "v": "1"}, 3, started)
@@ -454,7 +468,6 @@ async def start_retries_exhausted_dead_lettered(
     assert current_while_down == counter_while_down == "1"
     assert _ids(await cache_probe.version(2)) == [str(e2)]
     assert await scored_stream.pending_ids() == []
-    assert cache_task_done is False
 
 
 @pytest.mark.parametrize(
@@ -482,15 +495,19 @@ async def start_malformed_messages_dead_lettered(
             held_at = datetime.now(UTC)
             *malformed_ids, _valid_id = await scored_stream.hold_as_ghost(*malformed, valid)
             async with start_app(**RECLAIM_ENV):
+                cache_task = layer_tasks_module.get_layer_tasks()["cache"]
                 await _wait_current_version(cache_probe, 2, CLAIM_TIMEOUT_S + 0.5 + 3)
-                cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+                assert layer_tasks_module.get_layer_tasks()["cache"] is cache_task
+                assert not cache_task.done()
         else:
             async with start_app(**RECLAIM_ENV):
+                cache_task = layer_tasks_module.get_layer_tasks()["cache"]
                 held_at = datetime.now(UTC)
                 malformed_ids = [await scored_stream.add_fields(fields) for fields in malformed]
                 await scored_stream.add_fields(valid)
                 await _wait_current_version(cache_probe, 2, 5)
-                cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+                assert layer_tasks_module.get_layer_tasks()["cache"] is cache_task
+                assert not cache_task.done()
 
     delivery_count = 2 if reclaimed else 1
     # A reclaimed message is claimed no earlier than a claim timeout after its last delivery.
@@ -505,7 +522,6 @@ async def start_malformed_messages_dead_lettered(
     assert await cache_probe.get("morning_brief:version_counter") == "2"
     assert _ids(await cache_probe.version(2)) == [str(e1)]
     assert await scored_stream.pending_ids() == []
-    assert cache_task_done is False
 
 
 ORPHAN_ENV = {
@@ -653,10 +669,12 @@ async def start_orphan_cleanup_state_redis_down(
 
     with structlog.testing.capture_logs() as logs:
         async with start_app(**ORPHAN_ENV):
+            cache_task = layer_tasks_module.get_layer_tasks()["cache"]
             infra.redis_state.stop()
             # Two sweeps.
             await asyncio.sleep(2 * SWEEP_INTERVAL_S + 0.5)
-            cache_task_done_while_down = layer_tasks_module.get_layer_tasks()["cache"].done()
+            assert layer_tasks_module.get_layer_tasks()["cache"] is cache_task
+            assert not cache_task.done()
             infra.redis_state.restore()
             # Whatever the restart kept, the same cache plus one orphan.
             await _plant(state_redis, 5, 5, 1)
@@ -664,12 +682,70 @@ async def start_orphan_cleanup_state_redis_down(
             (e1,) = await cache_probe.seed(5.0)
             await scored_stream.publish(e1)
             await _wait_current_version(cache_probe, 6, 5)
-            cache_task_done = layer_tasks_module.get_layer_tasks()["cache"].done()
+            assert layer_tasks_module.get_layer_tasks()["cache"] is cache_task
+            assert not cache_task.done()
 
     sweep_failures = [log for log in logs if log["event"] == "Cache: orphan cleanup sweep failed"]
     assert sweep_failures
     assert all(log["log_level"] == "warning" and log["exc_info"] for log in sweep_failures)
-    assert cache_task_done_while_down is False
-    assert cache_task_done is False
     assert await cache_probe.version_keys() == ["morning_brief:v6"]
     assert _ids(await cache_probe.version(6)) == [str(e1)]
+
+
+async def start_crash_restarted(start_app, cache_probe, scored_stream):
+    """A consumer that crashes on a real Redis error is reported by GET /v1/health until it
+    restarts on its own, on the same consumer, and only the restarted consumer builds."""
+    with structlog.testing.capture_logs() as logs:
+        async with start_app(**CACHE_ENV, LAYER_RESTART_DELAY_S="2") as client:
+            await _wait_for(scored_stream.group_created, 5)
+            crashed_task = layer_tasks_module.get_layer_tasks()["cache"]
+            consumer = crashed_task.get_coro().cr_frame.f_locals["self"]
+            await scored_stream.destroy_group()
+
+            async def crashed() -> bool:
+                return any(log["event"] == "layer_task_crashed" for log in logs)
+
+            await _wait_for(crashed, 5)
+            while_crashed = await asyncio.wait_for(client.get("/v1/health"), REQUEST_TIMEOUT_S)
+
+            await _wait_for(scored_stream.group_created, 5)
+            restarted = await asyncio.wait_for(client.get("/v1/health"), REQUEST_TIMEOUT_S)
+            restarted_task = layer_tasks_module.get_layer_tasks()["cache"]
+            (e1,) = await cache_probe.seed(5.0)
+            await scored_stream.publish(e1)
+            await _wait_current_version(cache_probe, 2, 5)
+            # Longer than a batch timeout: a second consumer loop would build a third version.
+            await asyncio.sleep(0.5)
+
+            assert not restarted_task.done()
+            assert restarted_task.get_coro().cr_frame.f_locals["self"] is consumer
+
+    crash_logs = [log for log in logs if log["event"] == "layer_task_crashed"]
+    assert len(crash_logs) == 1
+    assert crash_logs[0]["log_level"] == "critical"
+    assert crash_logs[0]["layer"] == "cache"
+    crash = crash_logs[0]["exc_info"]
+    assert isinstance(crash, ExceptionGroup)
+    assert [type(exc) for exc in crash.exceptions] == [redis.exceptions.ResponseError]
+    assert crashed_task.done()
+    assert not crashed_task.cancelled()
+    assert restarted_task is not crashed_task
+    assert await cache_probe.get("morning_brief:version_counter") == "2"
+    assert _ids(await cache_probe.version(2)) == [str(e1)]
+    assert await scored_stream.pending_ids() == []
+    other_layers = {"entity_analysis": "ok", "aggregation": "ok", "scoring": "ok"}
+    assert while_crashed.status_code == 200
+    assert while_crashed.json() == {
+        "status": "degraded",
+        "database": "ok",
+        "redis_stream": "ok",
+        "redis_state": "ok",
+        "hk_stock_list": "ok",
+        "layers": {"cache": "error", **other_layers},
+    }
+    assert restarted.status_code == 200
+    assert restarted.json() == {
+        **while_crashed.json(),
+        "status": "healthy",
+        "layers": {"cache": "ok", **other_layers},
+    }
