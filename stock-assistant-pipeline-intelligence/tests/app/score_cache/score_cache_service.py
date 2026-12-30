@@ -437,8 +437,9 @@ async def build_new_version_success(
     ]
     before = datetime.now(UTC)
 
-    await ScoreCacheService(CONFIG).build_new_version([E2, E3, E4, E5])
+    version_written = await ScoreCacheService(CONFIG).build_new_version([E2, E3, E4, E5])
 
+    assert version_written == 5
     current_version.read_cache_version.assert_awaited_once_with(4)
     event_score_repository.fetch_scores_by_ids.assert_awaited_once_with([E2, E3, E4, E5])
     event_score_repository.fetch_scores.assert_not_awaited()
@@ -546,8 +547,9 @@ async def build_new_version_no_current_version(
         _score(E2, 3.0, 4.0, 1, 0.0),
     ]
 
-    await ScoreCacheService(CONFIG).build_new_version([E2])
+    version_written = await ScoreCacheService(CONFIG).build_new_version([E2])
 
+    assert version_written == 1
     event_score_repository.fetch_scores.assert_awaited_once()
     event_score_repository.fetch_scores_by_ids.assert_not_awaited()
     event_repository.fetch_events.assert_awaited_once_with([E1, E2])
@@ -573,6 +575,88 @@ async def build_new_version_no_current_version(
         ),
     ]
     cache_reader.hold_written_version.assert_called_once()
+
+
+async def build_new_version_no_new_scores(
+    event_repository, event_score_repository, current_version, cache_reader
+):
+    """With no Events, the daily refresh: nothing is read from the database, and every cached
+    Event stays, with its recency recomputed and re-ranked."""
+    before = datetime.now(UTC)
+
+    version_written = await ScoreCacheService(CONFIG).build_new_version([])
+
+    assert version_written == 5
+    current_version.read_cache_version.assert_awaited_once_with(4)
+    event_score_repository.fetch_scores_by_ids.assert_not_awaited()
+    event_score_repository.fetch_scores.assert_not_awaited()
+    event_repository.fetch_events.assert_not_awaited()
+    current_version.write_cache_version.assert_awaited_once()
+    version, events_json, updated_at, old_version = (
+        current_version.write_cache_version.await_args.args
+    )
+    assert (version, old_version) == (5, 4)
+    assert before <= updated_at <= datetime.now(UTC)
+    assert json.loads(events_json) == [
+        _record_json(
+            E1,
+            abs_final_score=6.0,
+            base_rule_score=6.0,
+            stored_base_rule_score=6.0,
+            direction=1,
+            stock_impact_score=3.0,
+        ),
+        _record_json(
+            E3,
+            abs_final_score=4.02,
+            base_rule_score=6.0,
+            stored_base_rule_score=6.0,
+            direction=1,
+            stock_impact_score=0.0,
+        ),
+        _record_json(
+            E2,
+            abs_final_score=2.68,
+            base_rule_score=4.0,
+            stored_base_rule_score=4.0,
+            direction=1,
+            stock_impact_score=0.0,
+        ),
+    ]
+    cache_reader.hold_written_version.assert_called_once()
+    held_version, held_records = cache_reader.hold_written_version.call_args.args
+    assert held_version == 5
+    assert [record.to_dict() for record in held_records] == json.loads(events_json)
+
+
+async def build_new_version_concurrent_builds(current_version):
+    """A build started while another is running waits for it, then builds on the version it
+    wrote."""
+    state = {"current": 4}
+    first_write_released = asyncio.Event()
+
+    async def write(version, _events_json, _updated_at, _old_version):
+        if version == 5:
+            await first_write_released.wait()
+        state["current"] = version
+
+    current_version.get_current_version.side_effect = lambda: state["current"]
+    current_version.incr_version_counter.side_effect = [5, 6]
+    current_version.write_cache_version.side_effect = write
+    service = ScoreCacheService(CONFIG)
+
+    first = asyncio.create_task(service.build_new_version([]))
+    second = asyncio.create_task(service.build_new_version([]))
+    await asyncio.sleep(0.01)
+    awaited_while_first_ran = current_version.get_current_version.await_count
+    first_write_released.set()
+    versions = await asyncio.gather(first, second)
+
+    assert awaited_while_first_ran == 1
+    assert versions == [5, 6]
+    assert [call.args[0] for call in current_version.write_cache_version.await_args_list] == [5, 6]
+    assert [call.args[3] for call in current_version.write_cache_version.await_args_list] == [4, 5]
+    assert current_version.read_cache_version.await_args_list == [mock.call(4), mock.call(5)]
 
 
 async def build_new_version_write_failed(event_score_repository, current_version, cache_reader):

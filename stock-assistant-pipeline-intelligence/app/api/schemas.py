@@ -99,6 +99,14 @@ class MorningBriefResponse(BaseModel):
     events: list[ScoredEventRecord]
 
 
+# ── POST /v1/admin/morning-brief-refresh ──────────────────────────────────────
+
+
+class MorningBriefRefreshResponse(BaseModel):
+    status: str = "success"
+    cache_version: int
+
+
 # ── POST /v1/admin/hk-stock-list-sync ─────────────────────────────────────────
 
 
