@@ -408,6 +408,7 @@ The cleaning layer consumes from `stream:raw_news_inserted` via Redis Streams Co
 | Primary trigger | Redis Streams `XREADGROUP COUNT+BLOCK` on `stream:raw_news_inserted`; on message received, enqueue `raw_id` to internal queue |
 | At-least-once delivery | Unacknowledged messages are automatically redelivered via `XAUTOCLAIM` after `STREAM_CLAIM_TIMEOUT_MS` |
 | Service restart recovery | Consumer Group position is preserved in Redis; processing resumes automatically from last ACKed message on restart |
+| Stream size | Every publish trims the stream to about `STREAM_MAXLEN` entries (`XADD … MAXLEN ~`), so streams don't grow without bound in Redis memory. The cap holds months of SADI's observed volume (under 1,000 messages a day), so only entries every consumer group has long since read are dropped — unless a consumer is down for that long |
 
 > **Design note:** Redis Streams persistence guarantees no message loss on service restart, eliminating the need for fallback polling. All inter-service signals use Redis Streams exclusively.
 
@@ -576,6 +577,7 @@ Backoff formula: `wait = DB_RETRY_BASE_WAIT_MS × 2^(attempt - 1)`
 | DB_MAX_RETRY | 3 | Max database operation retry attempts |
 | DB_RETRY_BASE_WAIT_MS | 100 | Database retry base wait time (ms) |
 | REDIS_URL | — | Redis connection string; required |
+| STREAM_MAXLEN | 100000 | Approximate entry cap per stream, applied on every publish |
 | CRAWL_MAX_RETRY | 3 | Max crawler retry attempts |
 | CRAWL_RETRY_BASE_WAIT_MS | 500 | Crawler retry base wait time (ms) |
 | CRAWL_REQUEST_TIMEOUT_S | 10 | Single page fetch timeout (seconds) |

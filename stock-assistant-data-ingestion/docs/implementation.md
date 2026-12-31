@@ -345,6 +345,7 @@ Top-level config object. Composed entirely of sub-configs.
 class AppConfig:
     db: DatabaseConfig
     redis_url: str                # env: REDIS_URL
+    stream_max_len: int           # env: STREAM_MAXLEN (default 100000) — approximate per-stream cap on publish
     crawl: CrawlConfig
     clean: CleanConfig
 ```
@@ -581,14 +582,14 @@ STREAM_CRAWL_COMPLETED   = "stream:crawl_completed"    # published by CrawlServi
 
 ```python
 class StreamClient:
-    def __init__(self, client: redis.asyncio.Redis): ...
+    def __init__(self, client: redis.asyncio.Redis, max_len: int): ...
 ```
 
-**Constructor:** Accepts an already-connected `redis.asyncio.Redis` instance. Do not call this directly — use `create_stream_client()` instead (see below), which creates the client and verifies connectivity.
+**Constructor:** Accepts an already-connected `redis.asyncio.Redis` instance and the per-stream entry cap `publish()` trims to. Do not call this directly — use `create_stream_client()` instead (see below), which creates the client and verifies connectivity.
 
 ---
 
-#### Function: `create_stream_client(redis_url: str) -> StreamClient`
+#### Function: `create_stream_client(redis_url: str, stream_max_len: int) -> StreamClient`
 
 ```
 Purpose : Create a Redis connection pool, verify connectivity with PING, and return
@@ -599,12 +600,12 @@ Raises  : ConnectionError if Redis is unreachable.
 ```
 
 ```python
-async def create_stream_client(redis_url: str) -> StreamClient:
+async def create_stream_client(redis_url: str, stream_max_len: int) -> StreamClient:
     client = redis.asyncio.Redis.from_url(redis_url, decode_responses=True)
     # from_url() creates a connection pool but opens no TCP connections yet.
     # PING forces an actual connection and fails fast if Redis is unreachable.
     await client.ping()
-    return StreamClient(client)
+    return StreamClient(client, stream_max_len)
 ```
 
 > **Why `decode_responses=True`?** redis-py returns `bytes` by default. Setting `decode_responses=True` makes it return `str` automatically, so fields from stream messages are plain strings without manual `.decode()` calls everywhere.
@@ -612,7 +613,8 @@ async def create_stream_client(redis_url: str) -> StreamClient:
 #### Method: `publish(stream: str, fields: dict) -> str`
 
 ```
-Purpose : Write a message to a Redis Stream.
+Purpose : Write a message to a Redis Stream (XADD ... MAXLEN ~ max_len), trimming the stream's
+          oldest entries to about max_len (system-design.md §4.2).
 Params  : stream — stream name, e.g. "stream:raw_news_inserted"
           fields — dict of field-value pairs, e.g. {"raw_id": str(raw_id)}
 Returns : The Redis message ID (e.g. "1712345678901-0") — log this for debugging.
@@ -1892,7 +1894,7 @@ async def lifespan(app: FastAPI):
     config = load_config()
 
     db = await create_db_client(config.db)
-    stream_client = await create_stream_client(config.redis_url)
+    stream_client = await create_stream_client(config.redis_url, config.stream_max_len)
     http_client = httpx.AsyncClient(
         follow_redirects=True,
         timeout=config.crawl.request_timeout_s,

@@ -69,15 +69,15 @@ uv pip install -r requirements.txt
 gcloud auth application-default login
 # or: export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
 
-# 5. Start local dependencies (shared with SADI; same postgres/redis instances
-#    in docker-compose for local dev — see Section 13.1 of the system-design doc)
-docker compose up -d postgres redis
+# 5. Start local dependencies from the repository root's docker-compose.yml (shared with
+#    SADI — see Section 13.1 of the system-design doc)
+(cd .. && docker compose up -d postgres redis)
 
-# 6. Create SAPI's own database — compose's POSTGRES_DB only creates SADI's `sadi`.
-#    SAPI uses a separate `sapi` database on the same instance, so the two services'
-#    alembic_version tables never collide (§17). Set DATABASE_URL to match (§4.1):
-#    postgresql://postgres:password@localhost:5432/sapi
-docker compose exec postgres createdb -U postgres sapi
+# 6. SAPI uses its own `sapi` database on the same instance, so the two services'
+#    alembic_version tables never collide (§17). Postgres's init script creates it on a
+#    fresh volume; on an older volume, create it once:
+#    (cd .. && docker compose exec postgres createdb -U postgres sapi)
+#    Set DATABASE_URL to match (§4.1): postgresql://postgres:password@localhost:5432/sapi
 
 # 7. Run database migrations
 alembic upgrade head
@@ -85,6 +85,16 @@ alembic upgrade head
 # 8. Start the service
 uvicorn app.main:app --reload --port 8001
 ```
+
+### Running the Whole Stack
+
+The repository root's `docker-compose.yml` runs SADI, SAPI, Postgres and Redis together; each service reads its own `.env`. Locally, add `docker-compose.local.yml`, which gives SAPI your application default credentials (step 4):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build   # from the repository root
+```
+
+On a fresh setup the migrations and the `sapi-entity-analysis` consumer group must exist before SAPI's first start: `scripts/deploy/deploy.sh`, which sets up the production-like VM, runs every step in order and installs the daily triggers that stand in for Admin's jobs.
 
 ### Running Tests
 
@@ -191,10 +201,12 @@ sapi/
 │       ├── 002_create_events.py         # events + event_entity_map
 │       └── 003_create_event_scores.py   # event_scores
 ├── scripts/
-│   └── test-live.sh                     # one-command live integration run (§1 Running Tests)
+│   ├── test-live.sh                     # one-command live integration run (§1 Running Tests)
+│   └── deploy/                          # production-like VM: deploy.sh, crontab.txt, trigger scripts, Postgres init script (§1)
 ├── Dockerfile
+├── .env.example
 ├── requirements.txt
-└── docker-compose.yml
+└── requirements.lock                    # hash-pinned image dependencies, compiled from requirements.txt
 ```
 
 ---
