@@ -4,7 +4,7 @@
 
 **Mars Wealthfinder (MWP)** is a Hong Kong equity news intelligence system. It ingests news from multiple sources, enriches it through an entity analysis and scoring pipeline, and produces a ranked "Morning Brief" of stock-relevant events for investment research.
 
-All three services are fully documented. **SADI implementation is substantially complete** (all 10 planned phases done — crawlers, cleaning pipeline, API, DB migrations, Docker packaging — see [stock-assistant-data-ingestion/progress.md](stock-assistant-data-ingestion/progress.md) for status and open questions). **SAPI and Admin are still design-only**, with no implementation code yet.
+All three services are fully documented. **SADI implementation is substantially complete** (all 10 planned phases done — crawlers, cleaning pipeline, API, DB migrations, Docker packaging — see [stock-assistant-data-ingestion/progress.md](stock-assistant-data-ingestion/progress.md) for status and open questions). **SAPI implementation is complete** (every feature ticket in [stock-assistant-pipeline-intelligence/docs/impl-plan.md](stock-assistant-pipeline-intelligence/docs/impl-plan.md) is done, including the deployment; only the Post-Release Tuning Validation runs remain). **Admin is still design-only**, with no implementation code yet.
 
 ---
 
@@ -59,7 +59,7 @@ Shared infrastructure: **PostgreSQL 16**, **Redis 7**
 | Service | Stack |
 |---------|-------|
 | SADI | Python 3.12, FastAPI, asyncio, httpx, trafilatura, Playwright |
-| SAPI | Python 3.12, FastAPI, asyncio, Celery, Vertex AI (Gemini) |
+| SAPI | Python 3.12, FastAPI, asyncio, Vertex AI (Gemini) |
 | Admin | Java 21, Spring Boot 3, Spring Data JPA, Flyway |
 
 ---
@@ -99,6 +99,6 @@ Always read the relevant documents before implementing any feature. All design d
 - [x] API specification complete
 - [x] SADI data source probe validated (all 4 sources pass)
 - [x] SADI service implementation — all 10 phases done: config, DB/Redis clients, models, 4 crawlers (HKEX, Ming Pao, AAStocks, Yahoo HK), cleaning pipeline, API routes, Alembic migrations, Dockerfile. Q-2 and Q-9 (previously open in `progress.md`) were both resolved 2026-09-14 via an 11-day real-traffic volume test — see `progress.md` (Open Questions): `CLEAN_BODY_MIN_LENGTH=50` validated as-is, and per-record DB batching determined not worth the complexity at observed volume.
-- [ ] SAPI service implementation — not started, design-only
+- [x] SAPI service implementation — all four layers (Entity Analysis, Aggregation, Scoring, Cache), the API and the deployment are done; the Post-Release Tuning Validation runs on the production-like VM are still to do
 - [ ] Admin service implementation — not started, design-only, `admin/` directory does not exist yet
-- [x] Docker Compose setup — done for SADI (`sadi` + `postgres:16-alpine` + `redis:7-alpine`); not yet extended to SAPI/Admin
+- [x] Docker Compose setup — the root `docker-compose.yml` runs SADI and SAPI on shared `postgres:16-alpine` + `redis:7-alpine`, deployed to a production-like VM by `stock-assistant-pipeline-intelligence/scripts/deploy/deploy.sh`; SADI's own compose file stays for SADI-only work; Admin not yet included
