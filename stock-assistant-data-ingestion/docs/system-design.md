@@ -216,8 +216,8 @@ flowchart TD
     S1 -->|AASTOCKS| S3[AAStocksCrawler]
     S1 -->|YAHOO_HK| S4[YahooHKCrawler]
 
-    TS1 --> LM1[playwright: titlesearch.xhtml by date]
-    LM1 --> LM2[Click LOAD MORE until Showing N of N]
+    TS1 --> LM1[playwright: titlesearch.xhtml for the window's HKT dates]
+    LM1 --> LM2[Click LOAD MORE until Showing N of N\nor the rows reach back past the window start]
     LM2 --> P1[Extract PDF links from table rows]
     P1 --> PF1[httpx: fetch each PDF]
     PF1 --> DB1[save to raw_news]
@@ -247,7 +247,7 @@ The crawler layer uses a strategy pattern. Each source has a dedicated Crawler c
 
 | Crawler Class | Source | List Discovery | Body Fetch |
 |---|---|---|---|
-| `HKEXCrawler` | HKEX | playwright: `titlesearch.xhtml` by date; LOAD MORE until all records shown (~14 clicks, ~44s) | httpx + pymupdf (PDF direct link, no auth required) |
+| `HKEXCrawler` | HKEX | playwright: `titlesearch.xhtml` for the window's HKT dates; LOAD MORE until all records are shown or the rows reach back past the window start (one or two clicks for a window between scheduled crawls; ~14 clicks, ~44s for a full day); keeps rows released inside the window | httpx + pymupdf (PDF direct link, no auth required) |
 | `YahooHKCrawler` | YAHOO_HK | feedparser RSS + `url_prefix_filter` | httpx + trafilatura |
 | `MingPaoCrawler` | MINGPAO | feedparser RSS | playwright headless browser + `article` CSS selector |
 | `AAStocksCrawler` | AASTOCKS | httpx list page + CSS selector `a[href*='/aafn-con/NOW.']` | httpx + CSS selector `[class*='newscon']` |
@@ -307,7 +307,7 @@ Retries are scoped to the stage of failure. Successful stages are not repeated.
 | HTML structure changed (empty body) | Log to `crawl_error_log`; requires manual intervention |
 | Unsupported Content-Type | Log to `crawl_error_log`; discard URL |
 
-> **Note:** `crawl_error_log` is a pure audit log and does not drive any retry business logic. For RSS-based sources (MINGPAO, YAHOO_HK), failed URLs within the time window will be re-discovered naturally in the next crawl execution. For non-RSS sources (HKEX, AASTOCKS), failed URLs within the same day's batch will not be automatically retried — manual intervention or next-day re-crawl is required.
+> **Note:** `crawl_error_log` is a pure audit log and does not drive any retry business logic. For RSS-based sources (MINGPAO, YAHOO_HK), failed URLs within the time window will be re-discovered naturally in the next crawl execution. For non-RSS sources (HKEX, AASTOCKS), failed URLs are not automatically retried and need manual intervention: a successful HKEX crawl's window is never searched again.
 
 **Retry mechanism:**
 - Retries execute within the same coroutine; no database state required
