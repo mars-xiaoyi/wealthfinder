@@ -1,5 +1,4 @@
 import logging
-from datetime import date
 from typing import Optional
 
 from app.config import CrawlSourceConfig
@@ -7,6 +6,7 @@ from app.crawl.crawlers.base_crawler import (
     BaseCrawler,
     CrawlResult,
     CrawlSuccessItem,
+    CrawlWindow,
 )
 from app.crawl.exceptions import CrawlFatalException
 from app.crawl.fetchers.feed_fetcher import FeedEntry, FeedFetchException, fetch_rss
@@ -41,9 +41,9 @@ class MingPaoCrawler(BaseCrawler):
         source_config: CrawlSourceConfig,
         page_crawler: PageCrawler,
         db: DatabaseClient,
-        crawl_date: Optional[date] = None,
+        window: Optional[CrawlWindow] = None,
     ) -> None:
-        super().__init__(source_config, page_crawler, db, crawl_date)
+        super().__init__(source_config, page_crawler, db, window)
 
     # ------------------------------------------------------------------ run
 

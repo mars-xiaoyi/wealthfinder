@@ -98,11 +98,11 @@ class TestBaseCrawlerInit:
         sc = MagicMock()
         pc = MagicMock()
         db = MagicMock()
-        c = _DummyCrawler(source_config=sc, page_crawler=pc, db=db, crawl_date=None)
+        c = _DummyCrawler(source_config=sc, page_crawler=pc, db=db, window=None)
         assert c.source_config is sc
         assert c.page_crawler is pc
         assert c.db is db
-        assert c.crawl_date is None
+        assert c.window is None
 
 
 class TestIsUrlInErrorLog:

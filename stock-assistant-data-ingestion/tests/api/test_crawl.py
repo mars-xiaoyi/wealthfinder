@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -7,6 +8,8 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api.routes.crawl import _log_task_exception, router
 from app.crawl.crawl_service import CrawlService
+from app.crawl.crawlers.base_crawler import CrawlWindow
+from app.crawl.source_name import CrawlSourceName
 
 
 # ---------------------------------------------------------------------------
@@ -40,13 +43,27 @@ class TestPostCrawlAccepted:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
             resp = await ac.post(
                 "/v1/crawl",
-                json={"execution_id": "exec-1", "source_name": "HKEX", "date": "2026-04-02"},
+                json={
+                    "execution_id": "exec-1",
+                    "source_name": "HKEX",
+                    "from": "2026-04-14T22:00:00+08:00",
+                    "to": "2026-04-15T09:00:00+08:00",
+                },
             )
 
         assert resp.status_code == 202
         body = resp.json()
         assert body["execution_id"] == "exec-1"
         assert body["status"] == "accepted"
+        await asyncio.sleep(0)
+        mock_crawl_service.execute.assert_called_once_with(
+            "exec-1",
+            CrawlSourceName.HKEX,
+            CrawlWindow(
+                start=datetime(2026, 4, 14, 14, 0, tzinfo=timezone.utc),
+                end=datetime(2026, 4, 15, 1, 0, tzinfo=timezone.utc),
+            ),
+        )
 
     @pytest.mark.asyncio
     async def test_schedules_background_task(self, mock_crawl_service):
@@ -54,7 +71,7 @@ class TestPostCrawlAccepted:
         started = asyncio.Event()
         finish = asyncio.Event()
 
-        async def fake_execute(execution_id, source_name, crawl_date):
+        async def fake_execute(execution_id, source_name, window):
             started.set()
             await finish.wait()
 
@@ -80,7 +97,7 @@ class TestPostCrawlAccepted:
         assert args[2] is None
 
     @pytest.mark.asyncio
-    async def test_date_optional_for_non_hkex(self, mock_crawl_service):
+    async def test_window_optional_for_non_hkex(self, mock_crawl_service):
         app = _create_test_app(mock_crawl_service)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
             resp = await ac.post(
@@ -117,12 +134,12 @@ class TestPostCrawlValidation:
         mock_crawl_service.execute.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_invalid_date_format_rejected(self, mock_crawl_service):
+    async def test_hkex_without_window_rejected(self, mock_crawl_service):
         app = _create_test_app(mock_crawl_service)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
             resp = await ac.post(
                 "/v1/crawl",
-                json={"execution_id": "exec-1", "source_name": "HKEX", "date": "not-a-date"},
+                json={"execution_id": "exec-1", "source_name": "HKEX"},
             )
         assert resp.status_code == 422
         mock_crawl_service.execute.assert_not_called()

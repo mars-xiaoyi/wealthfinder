@@ -2,23 +2,25 @@
 # Phase 2 — trigger a crawl for all 4 sources, verify persistence + completion
 # signal, then check the two documented validation-error paths.
 #
-# Override the HKEX date if you want a known-nonzero-volume day instead of
-# today, e.g.: HKEX_DATE=2026-04-14 ./02-crawl.sh
+# HKEX crawls the whole HKT day HKEX_DATE (from its 00:00 to the next day's
+# 00:00). Override it for a known-nonzero-volume day instead of today, e.g.:
+# HKEX_DATE=2026-04-14 ./02-crawl.sh
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 HKEX_DATE="${HKEX_DATE:-$(date +%F)}"
+HKEX_NEXT_DATE="$(python3 -c 'import datetime, sys; print(datetime.date.fromisoformat(sys.argv[1]) + datetime.timedelta(days=1))' "$HKEX_DATE")"
 
 for SRC in HKEX MINGPAO AASTOCKS YAHOO_HK; do
   EID=$(uuidgen)
-  DATE_FIELD=""
+  WINDOW_FIELDS=""
   if [ "$SRC" = "HKEX" ]; then
-    DATE_FIELD=",\"date\":\"$HKEX_DATE\""
+    WINDOW_FIELDS=",\"from\":\"${HKEX_DATE}T00:00:00+08:00\",\"to\":\"${HKEX_NEXT_DATE}T00:00:00+08:00\""
   fi
   echo "=== $SRC (execution_id=$EID) ==="
   curl -s -X POST "$BASE_URL/v1/crawl" \
     -H 'Content-Type: application/json' \
-    -d "{\"execution_id\":\"$EID\",\"source_name\":\"$SRC\"$DATE_FIELD}" | jq
+    -d "{\"execution_id\":\"$EID\",\"source_name\":\"$SRC\"$WINDOW_FIELDS}" | jq
   echo
 done
 

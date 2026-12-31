@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import random
-from datetime import date, datetime
+from datetime import datetime
 from typing import Optional
 
 from app.config import CrawlSourceConfig
@@ -10,6 +10,7 @@ from app.crawl.crawlers.base_crawler import (
     CrawlFailItem,
     CrawlResult,
     CrawlSuccessItem,
+    CrawlWindow,
 )
 from app.common.error_codes import CrawlErrorCode, DocumentParseErrorCode
 from app.crawl.exceptions import CrawlBlockedException, CrawlFatalException, CrawlRateLimitedException
@@ -37,9 +38,9 @@ class YahooHKCrawler(BaseCrawler):
         source_config: CrawlSourceConfig,
         page_crawler: PageCrawler,
         db: DatabaseClient,
-        crawl_date: Optional[date] = None,
+        window: Optional[CrawlWindow] = None,
     ) -> None:
-        super().__init__(source_config, page_crawler, db, crawl_date)
+        super().__init__(source_config, page_crawler, db, window)
 
     # ------------------------------------------------------------------ run
 

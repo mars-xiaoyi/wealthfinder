@@ -42,17 +42,18 @@ async def post_crawl(
     not pre-check DB/Redis connectivity.
     """
     logger.info(
-        "[crawl_route] POST /v1/crawl received: execution_id=%s source=%s date=%s",
+        "[crawl_route] POST /v1/crawl received: execution_id=%s source=%s from=%s to=%s",
         request.execution_id,
         request.source_name.value,
-        request.crawl_date,
+        request.window_start,
+        request.window_end,
     )
 
     task = asyncio.create_task(
         crawl_service.execute(
             request.execution_id,
             request.source_name,
-            request.crawl_date,
+            request.get_window(),
         )
     )
     task.add_done_callback(_log_task_exception)

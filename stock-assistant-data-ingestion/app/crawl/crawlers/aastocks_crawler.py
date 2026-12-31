@@ -2,17 +2,19 @@ import asyncio
 import logging
 import random
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional
 
 from bs4 import BeautifulSoup
 
+from app.common.time_utils import HKT
 from app.config import CrawlSourceConfig
 from app.crawl.crawlers.base_crawler import (
     BaseCrawler,
     CrawlFailItem,
     CrawlResult,
     CrawlSuccessItem,
+    CrawlWindow,
 )
 from app.common.error_codes import CrawlErrorCode, DocumentParseErrorCode
 from app.crawl.exceptions import CrawlBlockedException, CrawlFatalException, CrawlRateLimitedException
@@ -33,7 +35,6 @@ ARTICLE_BODY_SELECTOR = "[class*='newscon']"
 PUBLISHED_AT_SELECTOR = "div.newstime5"
 
 _PUBLISHED_AT_PATTERN = re.compile(r"(\d{4})/(\d{2})/(\d{2})\s+(\d{2}):(\d{2})")
-_HKT = timezone(timedelta(hours=8))
 
 
 class AAStocksCrawler(BaseCrawler):
@@ -46,9 +47,9 @@ class AAStocksCrawler(BaseCrawler):
         source_config: CrawlSourceConfig,
         page_crawler: PageCrawler,
         db: DatabaseClient,
-        crawl_date: Optional[date] = None,
+        window: Optional[CrawlWindow] = None,
     ) -> None:
-        super().__init__(source_config, page_crawler, db, crawl_date)
+        super().__init__(source_config, page_crawler, db, window)
 
     # ------------------------------------------------------------------ run
 
@@ -197,6 +198,6 @@ class AAStocksCrawler(BaseCrawler):
             if match is None:
                 continue
             year, month, day, hour, minute = (int(g) for g in match.groups())
-            hkt = datetime(year, month, day, hour, minute, tzinfo=_HKT)
+            hkt = datetime(year, month, day, hour, minute, tzinfo=HKT)
             return hkt.astimezone(timezone.utc)
         return None
