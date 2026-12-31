@@ -1552,7 +1552,7 @@ flowchart TD
 
 > **Crawl worker exception handling:** If `extract_body_auto()` raises an unexpected exception, catch it in the crawl worker, log the error, and build a `CrawlFailItem` with `error_type="PARSE"`. Same pattern as `PdfEncryptedException`/`PdfParseException` handling in `HKEXCrawler`.
 
-> **Coverage gap:** Yahoo RSS only returns 5 entries. If the crawl runs too infrequently, entries may drop off the feed before being captured. This is a scheduling concern handled by Admin Service — SADI only logs the warning.
+> **Coverage gap:** Yahoo RSS holds only its latest entries (system-design.md §2.3). If the crawl runs too infrequently, entries may drop off the feed before being captured. This is a scheduling concern handled by Admin Service — SADI only logs the warning.
 
 #### Helper: `_get_previous_crawl_time() -> Optional[datetime]`
 

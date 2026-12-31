@@ -184,14 +184,14 @@ This section documents the implementation details for each source crawler. It is
 
 | Item | Detail |
 |---|---|
-| RSS URL | `https://hk.finance.yahoo.com/news/rssindex` |
+| RSS URL | `https://hk.finance.yahoo.com/rss/` |
 | RSS auth | None |
-| RSS entry count | 5 entries per poll |
-| URL filter | RSS feed mixes real article URLs with `promotions.yahoo.com` ad URLs. Filter: retain only entries whose URL contains `hk.finance.yahoo.com/news/` |
+| RSS entry count | 50 entries per poll: the latest articles (48 in a weekday-afternoon sample, covering about 3.5 hours) plus ad items |
+| URL filter | The feed mixes articles with ad items, which carry no `<link>` and are skipped by `fetch_rss`. Filter: retain only entries whose URL contains `hk.finance.yahoo.com/news/` |
 | Article fetch | httpx (no browser required) |
 | Article body extraction | trafilatura auto-extraction (~739 chars average). No CSS selector override required |
 | `published_at` | From RSS `published` field. RFC 822 format; feedparser parses automatically. Convert to UTC before storing |
-| Coverage gap detection | RSS returns only 5 entries per poll. If the oldest entry in a poll has `published_at` newer than the previous crawl's execution time, log a warning: potential entries may have been missed. Crawl frequency is managed by Admin Service `scheduled_triggers` |
+| Coverage gap detection | The feed holds only its latest 50 entries. If the oldest entry in a poll has `published_at` newer than the previous crawl's execution time, log a warning: potential entries may have been missed. Crawl frequency is managed by Admin Service `scheduled_triggers` |
 
 ---
 
