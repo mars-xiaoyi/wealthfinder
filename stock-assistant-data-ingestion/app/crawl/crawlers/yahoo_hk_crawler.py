@@ -21,7 +21,7 @@ from app.db.connection import DatabaseClient
 logger = logging.getLogger(__name__)
 
 
-YAHOO_HK_RSS_URL = "https://hk.finance.yahoo.com/news/rssindex"
+YAHOO_HK_RSS_URL = "https://hk.finance.yahoo.com/rss/"
 YAHOO_HK_URL_PREFIX_FILTER = "hk.finance.yahoo.com/news/"
 
 

@@ -58,7 +58,6 @@ async def fetch_rss(url: str) -> list[FeedEntry]:
         link = entry.get("link", "").strip()
         if not title or not link:
             skipped += 1
-            logger.warning("[fetch_rss] Skipping entry with missing title or link: %s", entry)
             continue
 
         published_at: Optional[datetime] = None

@@ -214,11 +214,9 @@ class TestRun:
             published_at=datetime(2026, 4, 6, tzinfo=timezone.utc),
         )
 
+        fetch_rss = AsyncMock(return_value=[ad, real])
         with (
-            patch(
-                "app.crawl.crawlers.yahoo_hk_crawler.fetch_rss",
-                new=AsyncMock(return_value=[ad, real]),
-            ),
+            patch("app.crawl.crawlers.yahoo_hk_crawler.fetch_rss", new=fetch_rss),
             patch(
                 "app.crawl.crawlers.yahoo_hk_crawler.extract_body_auto",
                 return_value="body",
@@ -226,6 +224,7 @@ class TestRun:
         ):
             result = await crawler.run()
 
+        fetch_rss.assert_awaited_once_with("https://hk.finance.yahoo.com/rss/")
         assert len(result.successes) == 1
         assert result.successes[0].source_url == real.url
         # ad URL should not have been fetched
