@@ -1,10 +1,11 @@
-from datetime import date, datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from app.config import CrawlConfig, CrawlSourceConfig
 from app.common.error_codes import CrawlErrorCode, DocumentParseErrorCode
+from app.crawl.crawlers.base_crawler import CrawlWindow
 from app.crawl.exceptions import CrawlBlockedException, CrawlFatalException
 from app.crawl.crawlers.hkex_crawler import (
     PAGINATION_SELECTOR,
@@ -41,17 +42,25 @@ def make_db(in_error_log: bool = False) -> MagicMock:
     return db
 
 
+_HKT = timezone(timedelta(hours=8))
+# The whole of 2 April 2026, HKT.
+DAY_WINDOW = CrawlWindow(
+    start=datetime(2026, 4, 2, tzinfo=_HKT),
+    end=datetime(2026, 4, 3, tzinfo=_HKT),
+)
+
+
 def make_crawler(
     page_crawler=None,
     db=None,
-    crawl_date: date | None = None,
+    window: CrawlWindow = DAY_WINDOW,
     max_concurrent: int = 5,
 ) -> HKEXCrawler:
     return HKEXCrawler(
         source_config=make_source_config(max_concurrent),
         page_crawler=page_crawler or make_page_crawler(),
         db=db or make_db(),
-        crawl_date=crawl_date or date(2026, 4, 2),
+        window=window,
     )
 
 
@@ -442,7 +451,7 @@ class TestCollectAnnouncements:
         bm = _make_fake_browser_manager(page)
         crawler = make_crawler()
 
-        announcements = await crawler._collect_announcements(bm, date(2026, 4, 2))
+        announcements = await crawler._collect_announcements(bm, DAY_WINDOW)
 
         assert len(announcements) == 1
         assert announcements[0].pdf_url.startswith("https://www1.hkexnews.hk/")
@@ -469,7 +478,7 @@ class TestCollectAnnouncements:
         crawler = make_crawler()
 
         with caplog.at_level(_logging.INFO, logger="app.crawl.crawlers.hkex_crawler"):
-            announcements = await crawler._collect_announcements(bm, date(2026, 4, 2))
+            announcements = await crawler._collect_announcements(bm, DAY_WINDOW)
 
         assert len(announcements) == 1
         summary = next(
@@ -499,7 +508,7 @@ class TestCollectAnnouncements:
         bm = _make_fake_browser_manager(page)
         crawler = make_crawler()
 
-        await crawler._collect_announcements(bm, date(2026, 4, 2))
+        await crawler._collect_announcements(bm, DAY_WINDOW)
 
         assert page.click.call_count == 2  # clicked twice before reaching 3 of 3
         # Each click must be followed by wait_for_function polling the counter;
@@ -526,11 +535,166 @@ class TestCollectAnnouncements:
         bm = _make_fake_browser_manager(page)
         crawler = make_crawler()  # nav timeout = 15000, per make_page_crawler()
 
-        await crawler._collect_announcements(bm, date(2026, 4, 2))
+        await crawler._collect_announcements(bm, DAY_WINDOW)
 
         page.text_content.assert_called_once_with(
             PAGINATION_SELECTOR, timeout=15000
         )
+
+    @pytest.mark.asyncio
+    async def test_searches_every_hkt_date_of_the_window(self):
+        # 16:30 UTC on 14 April is 00:30 HKT on 15 April: the search uses HKT dates.
+        window = CrawlWindow(
+            start=datetime(2026, 4, 14, 16, 30, tzinfo=timezone.utc),
+            end=datetime(2026, 4, 16, 1, 0, tzinfo=timezone.utc),
+        )
+        page = _make_fake_page(pagination_states=["Showing 0 of 0 records"], rows=[])
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler(window=window)
+
+        announcements = await crawler._collect_announcements(bm, window)
+
+        assert announcements == []
+        url = page.goto.call_args.args[0]
+        assert "&from=20260415&to=20260416&" in url
+
+    @pytest.mark.asyncio
+    async def test_keeps_only_rows_released_inside_the_window(self):
+        window = CrawlWindow(
+            start=datetime(2026, 4, 14, 22, 30, tzinfo=_HKT),
+            end=datetime(2026, 4, 15, 9, 0, tzinfo=_HKT),
+        )
+        rows = [
+            _make_fake_row(pdf_href="/at_end.pdf", release="15/04/2026 09:00"),
+            _make_fake_row(pdf_href="/next_morning.pdf", release="15/04/2026 08:59"),
+            _make_fake_row(pdf_href="/unreadable.pdf", release="bogus"),
+            _make_fake_row(pdf_href="/at_start.pdf", release="14/04/2026 22:30"),
+            _make_fake_row(pdf_href="/before_start.pdf", release="14/04/2026 22:29"),
+        ]
+        page = _make_fake_page(pagination_states=["Showing 5 of 5 records"], rows=rows)
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler(window=window)
+
+        announcements = await crawler._collect_announcements(bm, window)
+
+        assert [a.pdf_url for a in announcements] == [
+            "https://www1.hkexnews.hk/next_morning.pdf",
+            "https://www1.hkexnews.hk/unreadable.pdf",
+            "https://www1.hkexnews.hk/at_start.pdf",
+        ]
+        assert [a.published_at for a in announcements] == [
+            datetime(2026, 4, 15, 0, 59, tzinfo=timezone.utc),
+            None,
+            datetime(2026, 4, 14, 14, 30, tzinfo=timezone.utc),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_compares_the_window_at_minute_precision(self):
+        window = CrawlWindow(
+            start=datetime(2026, 4, 14, 22, 5, 17, tzinfo=_HKT),
+            end=datetime(2026, 4, 15, 9, 0, 30, tzinfo=_HKT),
+        )
+        rows = [
+            _make_fake_row(pdf_href="/end_minute.pdf", release="15/04/2026 09:00"),
+            _make_fake_row(pdf_href="/start_minute.pdf", release="14/04/2026 22:05"),
+            _make_fake_row(pdf_href="/before.pdf", release="14/04/2026 22:04"),
+        ]
+        page = _make_fake_page(pagination_states=["Showing 3 of 3 records"], rows=rows)
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler(window=window)
+
+        announcements = await crawler._collect_announcements(bm, window)
+
+        assert [a.pdf_url for a in announcements] == [
+            "https://www1.hkexnews.hk/start_minute.pdf"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_keeps_loading_when_the_oldest_row_is_in_the_start_minute(self):
+        window = CrawlWindow(
+            start=datetime(2026, 4, 14, 22, 5, 17, tzinfo=_HKT),
+            end=datetime(2026, 4, 15, 9, 0, tzinfo=_HKT),
+        )
+        rows = [_make_fake_row(pdf_href="/start_minute.pdf", release="14/04/2026 22:05")]
+        page = _make_fake_page(
+            pagination_states=["Showing 100 of 101 records", "Showing 101 of 101 records"],
+            rows=rows,
+        )
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler(window=window)
+
+        announcements = await crawler._collect_announcements(bm, window)
+
+        assert page.click.call_count == 1
+        assert [a.pdf_url for a in announcements] == [
+            "https://www1.hkexnews.hk/start_minute.pdf"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_stops_loading_once_rows_reach_before_the_window(self):
+        window = CrawlWindow(
+            start=datetime(2026, 4, 14, 22, 0, tzinfo=_HKT),
+            end=datetime(2026, 4, 15, 9, 0, tzinfo=_HKT),
+        )
+        rows = [
+            _make_fake_row(pdf_href="/in_window.pdf", release="14/04/2026 22:10"),
+            _make_fake_row(pdf_href="/earlier.pdf", release="14/04/2026 21:59"),
+        ]
+        page = _make_fake_page(
+            pagination_states=["Showing 100 of 900 records"], rows=rows
+        )
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler(window=window)
+
+        announcements = await crawler._collect_announcements(bm, window)
+
+        page.click.assert_not_called()
+        assert [a.pdf_url for a in announcements] == [
+            "https://www1.hkexnews.hk/in_window.pdf"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_keeps_loading_when_the_oldest_row_is_at_the_window_start(self):
+        window = CrawlWindow(
+            start=datetime(2026, 4, 14, 22, 0, tzinfo=_HKT),
+            end=datetime(2026, 4, 15, 9, 0, tzinfo=_HKT),
+        )
+        rows = [_make_fake_row(pdf_href="/at_start.pdf", release="14/04/2026 22:00")]
+        page = _make_fake_page(
+            pagination_states=["Showing 100 of 101 records", "Showing 101 of 101 records"],
+            rows=rows,
+        )
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler(window=window)
+
+        announcements = await crawler._collect_announcements(bm, window)
+
+        assert page.click.call_count == 1
+        assert [a.pdf_url for a in announcements] == [
+            "https://www1.hkexnews.hk/at_start.pdf"
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "first_page_rows",
+        [
+            pytest.param([], id="no_rows"),
+            pytest.param([_make_fake_row(pdf_href="/a.pdf", release="bogus")], id="unreadable"),
+        ],
+    )
+    async def test_keeps_loading_when_the_oldest_release_time_is_unknown(
+        self, first_page_rows
+    ):
+        page = _make_fake_page(
+            pagination_states=["Showing 100 of 101 records", "Showing 101 of 101 records"],
+            rows=first_page_rows,
+        )
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler()
+
+        await crawler._collect_announcements(bm, DAY_WINDOW)
+
+        assert page.click.call_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +702,20 @@ class TestCollectAnnouncements:
 # ---------------------------------------------------------------------------
 
 class TestRun:
+    @pytest.mark.asyncio
+    async def test_no_window_raises_fatal(self):
+        crawler = HKEXCrawler(
+            source_config=make_source_config(),
+            page_crawler=make_page_crawler(),
+            db=make_db(),
+        )
+
+        with patch("app.crawl.crawlers.hkex_crawler.BrowserManager") as browser_manager:
+            with pytest.raises(CrawlFatalException):
+                await crawler.run()
+
+        browser_manager.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_phase1_failure_raises_fatal(self):
         crawler = make_crawler()

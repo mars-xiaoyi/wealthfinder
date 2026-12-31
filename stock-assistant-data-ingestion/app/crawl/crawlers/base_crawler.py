@@ -1,11 +1,19 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import datetime
 from typing import Optional
 
 from app.config import CrawlSourceConfig
 from app.db.connection import DatabaseClient
 from app.crawl.fetchers.page_crawler import PageCrawler
+
+
+@dataclass
+class CrawlWindow:
+    """The time range a crawl covers: from start (inclusive) to end (exclusive)."""
+
+    start: datetime     # timezone-aware
+    end: datetime       # timezone-aware
 
 
 @dataclass
@@ -48,12 +56,12 @@ class BaseCrawler(ABC):
         source_config: CrawlSourceConfig,
         page_crawler: PageCrawler,
         db: DatabaseClient,
-        crawl_date: Optional[date] = None,
+        window: Optional[CrawlWindow] = None,
     ) -> None:
         self.source_config = source_config
         self.page_crawler = page_crawler
         self.db = db
-        self.crawl_date = crawl_date
+        self.window = window
 
     @abstractmethod
     async def run(self) -> CrawlResult:

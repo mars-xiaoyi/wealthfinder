@@ -1,15 +1,16 @@
 """
 Live integration test for HKEXCrawler.
 
-WARNING: a full run fetches every PDF HKEX published on the target date
-(typically several hundred), so this can take multiple minutes. Only runs
-with `pytest -m live`.
+WARNING: a run fetches every PDF HKEX released inside the window (typically
+a hundred or more), so this can take multiple minutes. Only runs with
+`pytest -m live`.
 """
 
-from datetime import date
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.crawl.crawlers.base_crawler import CrawlWindow
 from app.crawl.crawlers.hkex_crawler import HKEXCrawler
 
 from .conftest import assert_success_shape, summarize
@@ -22,7 +23,10 @@ async def test_hkex_live_end_to_end(source_config, page_crawler, stub_db):
         source_config=source_config,
         page_crawler=page_crawler,
         db=stub_db,
-        crawl_date=date(2026, 4, 14),
+        window=CrawlWindow(
+            start=datetime(2026, 4, 14, 22, 30, tzinfo=timezone(timedelta(hours=8))),
+            end=datetime(2026, 4, 15, 9, 0, tzinfo=timezone(timedelta(hours=8))),
+        ),
     )
 
     result = await crawler.run()

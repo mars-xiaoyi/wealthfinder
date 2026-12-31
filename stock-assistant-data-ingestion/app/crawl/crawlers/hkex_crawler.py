@@ -4,15 +4,17 @@ import random
 import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional
 
+from app.common.time_utils import HKT
 from app.config import CrawlSourceConfig
 from app.crawl.crawlers.base_crawler import (
     BaseCrawler,
     CrawlFailItem,
     CrawlResult,
     CrawlSuccessItem,
+    CrawlWindow,
 )
 from app.crawl.fetchers.browser_manager import BrowserManager
 from app.common.error_codes import CrawlErrorCode, DocumentParseErrorCode
@@ -28,7 +30,7 @@ HKEX_BASE_URL = "https://www1.hkexnews.hk"
 HKEX_SEARCH_URL_TEMPLATE = (
     "https://www1.hkexnews.hk/search/titlesearch.xhtml"
     "?lang=EN&category=0&market=SEHK&searchType=0&stockId="
-    "&from={date}&to={date}&title="
+    "&from={from_date}&to={to_date}&title="
 )
 
 PAGINATION_SELECTOR = ".component-loadmore-leftPart__container"
@@ -39,7 +41,7 @@ HEADLINE_SELECTOR = "td > div.headline"
 RELEASE_TIME_SELECTOR = "td.release-time"
 STOCK_CODE_SELECTOR = "td.stock-short-code"
 
-MAX_LOAD_MORE_CLICKS = 30  # safety upper bound; ~14 expected in practice
+MAX_LOAD_MORE_CLICKS = 30  # safety upper bound, ~3,000 rows; a full day needs ~14, a window between crawls 1-2
 
 
 @dataclass
@@ -64,22 +66,28 @@ class HKEXCrawler(BaseCrawler):
         source_config: CrawlSourceConfig,
         page_crawler: PageCrawler,
         db: DatabaseClient,
-        crawl_date: Optional[date] = None,
+        window: Optional[CrawlWindow] = None,
     ) -> None:
-        super().__init__(source_config, page_crawler, db, crawl_date)
+        super().__init__(source_config, page_crawler, db, window)
 
     # ------------------------------------------------------------------ run
 
     async def run(self) -> CrawlResult:
-        target_date = self.crawl_date or datetime.now(timezone.utc).date()
-        logger.info("[hkex_crawler] Starting crawl for date=%s", target_date)
+        if self.window is None:
+            raise CrawlFatalException("HKEX crawl has no time window")
+        window = self.window
+        logger.info(
+            "[hkex_crawler] Starting crawl for %s to %s",
+            window.start.isoformat(),
+            window.end.isoformat(),
+        )
 
         result = CrawlResult()
         browser_manager = BrowserManager()
         await browser_manager.start()
         try:
             try:
-                announcements = await self._collect_announcements(browser_manager, target_date)
+                announcements = await self._collect_announcements(browser_manager, window)
             except CrawlFatalException:
                 raise
             except Exception as exc:
@@ -110,9 +118,16 @@ class HKEXCrawler(BaseCrawler):
     async def _collect_announcements(
         self,
         browser_manager: BrowserManager,
-        target_date: date,
+        window: CrawlWindow,
     ) -> list[HKEXAnnouncement]:
-        url = HKEX_SEARCH_URL_TEMPLATE.format(date=target_date.strftime("%Y%m%d"))
+        """The filings released inside the window, plus those whose release time is unreadable."""
+        url = HKEX_SEARCH_URL_TEMPLATE.format(
+            from_date=window.start.astimezone(HKT).strftime("%Y%m%d"),
+            to_date=window.end.astimezone(HKT).strftime("%Y%m%d"),
+        )
+        # Release times are whole minutes, so the window is compared at minute precision too.
+        start = window.start.replace(second=0, microsecond=0)
+        end = window.end.replace(second=0, microsecond=0)
         nav_timeout_ms = self.page_crawler.config.browser_navigation_timeout_ms
         context = await browser_manager.acquire_context()
         try:
@@ -128,6 +143,15 @@ class HKEXCrawler(BaseCrawler):
                 )
                 if showing >= total:
                     logger.info("[hkex_crawler] All %d rows visible", total)
+                    break
+                # Rows are newest first, so the rest are all older than the window.
+                oldest = await self._get_oldest_release_time(page)
+                if oldest is not None and oldest < start:
+                    logger.info(
+                        "[hkex_crawler] Rows reach back past the window start at %d of %d",
+                        showing,
+                        total,
+                    )
                     break
                 logger.debug("[hkex_crawler] Clicking LOAD MORE (#%d)", click_idx + 1)
                 await page.click(LOAD_MORE_SELECTOR, timeout=nav_timeout_ms)
@@ -159,10 +183,14 @@ class HKEXCrawler(BaseCrawler):
             drop_reasons: Counter[str] = Counter()
             for row in row_elements:
                 parsed, reason = await self._extract_row(row)
-                if parsed is not None:
-                    announcements.append(parsed)
-                else:
+                if parsed is None:
                     drop_reasons[reason] += 1
+                elif parsed.published_at is not None and not (
+                    start <= parsed.published_at < end
+                ):
+                    drop_reasons["outside_window"] += 1
+                else:
+                    announcements.append(parsed)
             logger.info(
                 "[hkex_crawler] Phase 1 row buckets: total=%d parsed=%d drops=%s",
                 len(row_elements),
@@ -172,6 +200,18 @@ class HKEXCrawler(BaseCrawler):
             return announcements
         finally:
             await browser_manager.release_context(context)
+
+    async def _get_oldest_release_time(self, page) -> Optional[datetime]:
+        """The last visible row's release time, or None if there is no row or it is unreadable."""
+        rows = await page.query_selector_all(ROW_SELECTOR)
+        if not rows:
+            return None
+        release_el = await rows[-1].query_selector(RELEASE_TIME_SELECTOR)
+        release_raw = (await release_el.text_content() if release_el else "") or ""
+        try:
+            return self._parse_release_time(release_raw.strip())
+        except ValueError:
+            return None
 
     async def _extract_row(
         self, row
@@ -356,7 +396,7 @@ class HKEXCrawler(BaseCrawler):
             raise ValueError(f"No timestamp pattern in {raw!r}")
         hkt = datetime.strptime(match.group(1), "%d/%m/%Y %H:%M")
         # HKT is UTC+8; convert to UTC
-        utc = hkt.replace(tzinfo=timezone(timedelta(hours=8))).astimezone(timezone.utc)
+        utc = hkt.replace(tzinfo=HKT).astimezone(timezone.utc)
         return utc
 
     @staticmethod

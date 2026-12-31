@@ -1,5 +1,5 @@
 import logging
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,6 +11,7 @@ from app.crawl.crawlers.base_crawler import (
     CrawlFailItem,
     CrawlResult,
     CrawlSuccessItem,
+    CrawlWindow,
 )
 from app.crawl.crawl_service import CrawlService
 from app.common.error_codes import CrawlErrorCode
@@ -86,9 +87,13 @@ def make_failure(url="https://x/bad") -> CrawlFailItem:
 class TestCreateCrawler:
     def test_dispatches_hkex(self):
         service, *_ = make_service()
-        c = service._create_crawler(CrawlSourceName.HKEX, date(2026, 4, 2))
+        window = CrawlWindow(
+            start=datetime(2026, 4, 14, 14, 0, tzinfo=timezone.utc),
+            end=datetime(2026, 4, 15, 1, 0, tzinfo=timezone.utc),
+        )
+        c = service._create_crawler(CrawlSourceName.HKEX, window)
         assert isinstance(c, HKEXCrawler)
-        assert c.crawl_date == date(2026, 4, 2)
+        assert c.window == window
 
     def test_dispatches_mingpao(self):
         service, *_ = make_service()

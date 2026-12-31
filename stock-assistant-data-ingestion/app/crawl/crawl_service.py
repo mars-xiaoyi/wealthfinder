@@ -1,6 +1,6 @@
 import json
 import logging
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from typing import Optional
 from uuid import uuid4
 
@@ -12,6 +12,7 @@ from app.crawl.crawlers.base_crawler import (
     CrawlFailItem,
     CrawlResult,
     CrawlSuccessItem,
+    CrawlWindow,
 )
 from app.crawl.exceptions import CrawlFatalException
 from app.crawl.crawlers.hkex_crawler import HKEXCrawler
@@ -82,20 +83,20 @@ class CrawlService:
         self,
         execution_id: str,
         source_name: CrawlSourceName,
-        crawl_date: Optional[date],
+        window: Optional[CrawlWindow],
     ) -> None:
         """
         Run one full crawl execution end-to-end. Never raises — all outcomes are
         signalled via stream:crawl_completed.
         """
         logger.info(
-            "[crawl_service] execute start: execution_id=%s source=%s date=%s",
+            "[crawl_service] execute start: execution_id=%s source=%s window=%s",
             execution_id,
             source_name.value,
-            crawl_date,
+            window,
         )
         try:
-            crawler = self._create_crawler(source_name, crawl_date)
+            crawler = self._create_crawler(source_name, window)
             try:
                 result = await crawler.run()
             except CrawlFatalException as exc:
@@ -139,11 +140,11 @@ class CrawlService:
     def _create_crawler(
         self,
         source_name: CrawlSourceName,
-        crawl_date: Optional[date],
+        window: Optional[CrawlWindow],
     ) -> BaseCrawler:
         source_config = self._config.crawl_sources[source_name.value]
         crawler_cls = self.CRAWLER_REGISTRY[source_name]
-        return crawler_cls(source_config, self._page_crawler, self._db, crawl_date)
+        return crawler_cls(source_config, self._page_crawler, self._db, window)
 
     async def _persist_successes(
         self,

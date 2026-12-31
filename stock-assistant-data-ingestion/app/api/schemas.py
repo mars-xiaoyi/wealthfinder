@@ -1,10 +1,11 @@
-from datetime import date, datetime
+from datetime import datetime
 from enum import Enum
 from typing import List, Optional, Union
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
+from app.crawl.crawlers.base_crawler import CrawlWindow
 from app.crawl.source_name import CrawlSourceName
 
 
@@ -36,7 +37,29 @@ class ComponentStatus(str, Enum):
 class CrawlRequest(BaseModel):
     execution_id: str
     source_name: CrawlSourceName
-    crawl_date: Optional[date] = Field(default=None, alias="date")  # ISO 8601 "YYYY-MM-DD"; only used by HKEX
+    # ISO 8601 datetimes with a timezone; required for HKEX, ignored by the other sources
+    window_start: Optional[AwareDatetime] = Field(default=None, alias="from")
+    window_end: Optional[AwareDatetime] = Field(default=None, alias="to")
+
+    @model_validator(mode="after")
+    def _check_window(self) -> "CrawlRequest":
+        if self.source_name is CrawlSourceName.HKEX and (
+            self.window_start is None or self.window_end is None
+        ):
+            raise ValueError("an HKEX crawl needs both from and to")
+        if (
+            self.window_start is not None
+            and self.window_end is not None
+            and self.window_start >= self.window_end
+        ):
+            raise ValueError("from must be before to")
+        return self
+
+    def get_window(self) -> Optional[CrawlWindow]:
+        """The requested time window, or None if the request has none."""
+        if self.window_start is None or self.window_end is None:
+            return None
+        return CrawlWindow(start=self.window_start, end=self.window_end)
 
 
 class CrawlResponse(BaseModel):

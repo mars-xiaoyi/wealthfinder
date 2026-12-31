@@ -16,6 +16,7 @@ from app.api.schemas import (
     HealthResponse,
     HealthStatus,
 )
+from app.crawl.crawlers.base_crawler import CrawlWindow
 from app.crawl.source_name import CrawlSourceName
 
 
@@ -34,27 +35,33 @@ class TestCrawlSourceName:
 
 
 class TestCrawlRequest:
-    def test_valid_without_date(self):
+    def test_valid_hkex_with_window(self):
+        """JSON input uses 'from' and 'to' as the wire names (aliases)."""
         req = CrawlRequest.model_validate(
-            {"execution_id": "exec-001", "source_name": "HKEX"}
+            {
+                "execution_id": "exec-001",
+                "source_name": "HKEX",
+                "from": "2026-04-14T22:00:00+08:00",
+                "to": "2026-04-15T09:00:00+08:00",
+            }
         )
         assert req.execution_id == "exec-001"
         assert req.source_name == CrawlSourceName.HKEX
-        assert req.crawl_date is None
-
-    def test_valid_with_iso8601_date_via_alias(self):
-        """JSON input uses 'date' as the wire name (alias)."""
-        req = CrawlRequest.model_validate(
-            {"execution_id": "exec-002", "source_name": "HKEX", "date": "2026-04-06"}
+        assert req.window_start == datetime(2026, 4, 14, 14, 0, tzinfo=timezone.utc)
+        assert req.window_end == datetime(2026, 4, 15, 1, 0, tzinfo=timezone.utc)
+        assert req.get_window() == CrawlWindow(
+            start=datetime(2026, 4, 14, 14, 0, tzinfo=timezone.utc),
+            end=datetime(2026, 4, 15, 1, 0, tzinfo=timezone.utc),
         )
-        assert req.crawl_date == date(2026, 4, 6)
 
-    def test_valid_with_date_object(self):
-        d = date(2026, 1, 15)
+    def test_valid_non_hkex_without_window(self):
         req = CrawlRequest.model_validate(
-            {"execution_id": "exec-003", "source_name": "HKEX", "date": d}
+            {"execution_id": "exec-002", "source_name": "MINGPAO"}
         )
-        assert req.crawl_date == d
+        assert req.source_name == CrawlSourceName.MINGPAO
+        assert req.window_start is None
+        assert req.window_end is None
+        assert req.get_window() is None
 
     def test_invalid_source_name_rejected(self):
         with pytest.raises(ValidationError) as exc_info:
@@ -63,16 +70,55 @@ class TestCrawlRequest:
             )
         assert "source_name" in str(exc_info.value)
 
-    def test_invalid_date_format_rejected(self):
+    @pytest.mark.parametrize(
+        "window",
+        [
+            pytest.param({}, id="no_window"),
+            pytest.param({"from": "2026-04-14T22:00:00+08:00"}, id="no_to"),
+            pytest.param({"to": "2026-04-15T09:00:00+08:00"}, id="no_from"),
+        ],
+    )
+    def test_hkex_without_full_window_rejected(self, window):
         with pytest.raises(ValidationError):
             CrawlRequest.model_validate(
-                {"execution_id": "exec-005", "source_name": "HKEX", "date": "20260406"}
+                {"execution_id": "exec-005", "source_name": "HKEX", **window}
             )
 
-    def test_invalid_date_value_rejected(self):
+    @pytest.mark.parametrize(
+        "window_end",
+        [
+            pytest.param("2026-04-14T22:00:00+08:00", id="equal"),
+            pytest.param("2026-04-14T21:00:00+08:00", id="earlier"),
+        ],
+    )
+    def test_from_not_before_to_rejected(self, window_end):
         with pytest.raises(ValidationError):
             CrawlRequest.model_validate(
-                {"execution_id": "exec-006", "source_name": "HKEX", "date": "2026-13-01"}
+                {
+                    "execution_id": "exec-006",
+                    "source_name": "HKEX",
+                    "from": "2026-04-14T22:00:00+08:00",
+                    "to": window_end,
+                }
+            )
+
+    @pytest.mark.parametrize(
+        "window_start",
+        [
+            pytest.param("2026-04-14T22:00:00", id="no_timezone"),
+            pytest.param("2026-04-14", id="date_only"),
+            pytest.param("not-a-datetime", id="garbage"),
+        ],
+    )
+    def test_invalid_from_rejected(self, window_start):
+        with pytest.raises(ValidationError):
+            CrawlRequest.model_validate(
+                {
+                    "execution_id": "exec-007",
+                    "source_name": "HKEX",
+                    "from": window_start,
+                    "to": "2026-04-15T09:00:00+08:00",
+                }
             )
 
 
