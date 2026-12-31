@@ -71,7 +71,7 @@ SADI is the data entry point of the HK Stock AI Research Assistant. It is respon
 | HKEx NEWSLINE | EN / ZH | `HKEXCrawler` — playwright daily batch pull via `titlesearch.xhtml`; LOAD MORE pagination; PDF direct fetch via httpx |
 | Ming Pao Finance | Traditional Chinese | `MingPaoCrawler` — feedparser RSS for URL discovery; playwright headless browser for article body (httpx blocked by TLS fingerprint) |
 | AAStocks | Traditional Chinese | `AAStocksCrawler` — httpx list page + CSS selector for URL discovery; httpx + CSS selector for article body |
-| Yahoo Finance HK | English | `YahooHKCrawler` — feedparser RSS with `url_prefix_filter` for URL discovery; httpx + trafilatura for article body |
+| Yahoo Finance HK | Traditional Chinese | `YahooHKCrawler` — feedparser RSS with `url_prefix_filter` for URL discovery; httpx + trafilatura for article body |
 
 > **Source strategy validation status:** All four sources fully validated as of probe v4 (2026-04-06). See Section 2.3 for per-source implementation details.
 >

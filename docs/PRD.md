@@ -97,7 +97,7 @@ MVP operates in single-user mode. No authentication, no user database, no multi-
 | HKEX NEWSLINE          | Official filings (PDF)   | Bilingual (EN/ZH)    | Regulatory announcements & circulars, tagged by stock code | P1           |
 | Ming Pao 明報          | RSS (teaser only — see note) | Traditional Chinese  | General HK economy & corporate news                      | P2           |
 | AAStocks 阿斯達克      | Web scrape               | Traditional Chinese  | HK-specific stock/financial news                          | P2           |
-| Yahoo Finance HK       | RSS feed                 | English               | General finance news                                       | P2           |
+| Yahoo Finance HK       | RSS feed                 | Traditional Chinese   | General finance news                                       | P2           |
 
 *This table reflects the 4 sources SADI actually implements (`CrawlSourceName`: `HKEX`/`MINGPAO`/`AASTOCKS`/`YAHOO_HK`), replacing this section's original v0.5 6-source plan (South China Morning Post, Reuters Asia, Bloomberg HK, AAStocks, HKEx NEWSLINE, Yahoo Finance HK) — SADI's docs don't state why the source list changed during implementation, only that it did. Priority tiers match Admin's live `data_sources` seed data (`admin-tad.md` §4.1); no source is currently seeded at P3. Ming Pao's body is currently a ~150–250 char RSS `<description>` teaser, not full article text, due to a Cloudflare block encountered on SADI's dev network (2026-08-31, `admin-tad.md` §4.1's revision note) — full-article fetch for HKEX, AAStocks, and Yahoo HK was unaffected; revisit Ming Pao upward if this proves network-specific once running from the real deployment target.*
 
