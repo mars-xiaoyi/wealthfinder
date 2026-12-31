@@ -293,7 +293,10 @@ flowchart TD
     E -->|FAILED| G([raise CrawlFailedError\nmessage.error_detail])
 ```
 
-> `from` and `to` in the request body are the window the crawl covers, as ISO 8601 UTC datetimes: `to` is this trigger's scheduled time, and `from` is the previous scheduled HKEX trigger time, so consecutive HKEX crawls cover every filing exactly once. SADI uses them only for HKEX; other sources ignore them.
+> `from` and `to` in the request body are the window an HKEX crawl covers, as ISO 8601 UTC datetimes; SADI uses them only for HKEX, so other sources' requests leave them out.
+> - `to` is this trigger's scheduled time.
+> - `from` is the `start_time` of the latest `SUCCESS` execution of any HKEX crawl job (`hkex-morning-crawl` and `hkex-evening-crawl` share one chain): that execution's window ended there. A crawl that fails, is missed or is skipped doesn't move `from`, so the next HKEX crawl covers its window too. With no successful HKEX execution yet, `from` is the previous scheduled HKEX trigger time.
+> - Windows can overlap after a failure; SADI stores each filing once by its URL.
 
 > `execute()` is subject to `Future.get(execution_timeout_s)` timeout enforced by `JobExecutor`. On timeout, the framework marks the execution `FAILED` and calls `complete_with_error()`.
 
