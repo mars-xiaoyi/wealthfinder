@@ -46,7 +46,7 @@ Stores job configuration. One record per named job. Modified by operators only.
 | `job_name` | VARCHAR | Human-readable name, e.g. `hkex-morning-crawl` |
 | `job_type` | ENUM | `ONE_TIME` / `RECURRING` |
 | `handler_key` | VARCHAR | Maps to handler class name in handlers package, e.g. `CRAWL` |
-| `job_params` | JSONB | Per-job parameters passed to handler via `JobContext`, e.g. `{"source_name": "HKEX", "date_offset": 0}` |
+| `job_params` | JSONB | Per-job parameters passed to handler via `JobContext`, e.g. `{"source_name": "HKEX"}` |
 | `start_time` | TIME (UTC) | Daily trigger time; for `RECURRING` defines first trigger of the day |
 | `interval_value` | INTEGER | Null for `ONE_TIME` |
 | `interval_unit` | ENUM | `MINUTE` / `HOUR` / `DAY`; Null for `ONE_TIME` |
