@@ -190,7 +190,7 @@ This section documents the implementation details for each source crawler. It is
 | URL filter | The feed mixes articles with ad items, which carry no `<link>` and are skipped by `fetch_rss`. Filter: retain only entries whose URL contains `hk.finance.yahoo.com/news/` |
 | Article fetch | httpx (no browser required) |
 | Article body extraction | trafilatura auto-extraction (~739 chars average). No CSS selector override required |
-| `published_at` | From RSS `published` field. RFC 822 format; feedparser parses automatically. Convert to UTC before storing |
+| `published_at` | From RSS `published` field. ISO 8601 with an explicit offset (e.g. `2026-12-31T10:52:09+00:00`); feedparser parses automatically. Convert to UTC before storing |
 | Coverage gap detection | The feed holds only its latest 50 entries. If the oldest entry in a poll has `published_at` newer than the previous crawl's execution time, log a warning: potential entries may have been missed. Crawl frequency is managed by Admin Service `scheduled_triggers` |
 
 ---
@@ -373,7 +373,7 @@ Retries are scoped to the stage of failure. Successful stages are not repeated.
 | **MINGPAO** — Browser crawl | playwright headless browser GET article URL (`waitUntil='domcontentloaded'`); extract with `article` CSS selector; fallback `published_at` from CSS-scoped `div.date.color2nd` (not the date-only `div[itemprop="datePublished"]` sibling) if RSS field missing | Plain text body |
 | **AASTOCKS** — List fetch | httpx GET list page (`/tc/` prefix); CSS selector `a[href*='/aafn-con/NOW.']` extracts 9 article URLs | Article URL list |
 | **AASTOCKS** — Article crawl | httpx GET article URL (`/tc/` prefix); CSS selector `[class*='newscon']` extracts body; `published_at` extracted from CSS-scoped `div.newstime5` (skipping its `newshead-Source` sibling that holds the source label), where the timestamp is embedded inside a `document.write(ConvertToLocalTime({dt:'YYYY/MM/DD HH:MM'}))` JS call — regex against the div's inner HTML, then HKT→UTC | Plain text body |
-| **YAHOO_HK** — RSS fetch | feedparser GET RSS; apply `url_prefix_filter` (`hk.finance.yahoo.com/news/`) to discard ad URLs; returns ≤5 real entries; `published_at` from RSS `published` field converted to UTC | Article list (title, url, published_at) |
+| **YAHOO_HK** — RSS fetch | feedparser GET RSS; skip entries without a link (ad items) and apply `url_prefix_filter` (`hk.finance.yahoo.com/news/`); returns the feed's latest articles (§2.3); `published_at` from RSS `published` field converted to UTC | Article list (title, url, published_at) |
 | **YAHOO_HK** — Coverage check | If oldest entry `published_at` > previous crawl execution time: log warning (potential gap) | Warning log entry |
 | **YAHOO_HK** — Article crawl | httpx GET article URL; trafilatura auto-extraction | Plain text body |
 | Save | Write to `raw_news` (`INSERT ON CONFLICT DO NOTHING`); write to `stream:raw_news_inserted` | `raw_news` record + Stream message |
