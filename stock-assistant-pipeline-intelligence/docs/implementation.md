@@ -94,7 +94,7 @@ The repository root's `docker-compose.yml` runs SADI, SAPI, Postgres and Redis t
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build   # from the repository root
 ```
 
-On a fresh setup the migrations and the `sapi-entity-analysis` consumer group must exist before SAPI's first start: `scripts/deploy/deploy.sh`, which sets up the production-like VM, runs every step in order and installs the crontab: Admin's scheduled jobs (admin-tad.md §3's seed schedule) until Admin exists, and `scripts/deploy/sample_run.py`, which records the Morning Brief's latency, stream backlogs and daily brief snapshots under `logs/` for the tuning runs.
+On a fresh setup the migrations and the `sapi-entity-analysis` consumer group must exist before SAPI's first start: `scripts/deploy/deploy.sh`, which sets up the production-like VM, runs every step in order and installs the crontab: Admin's scheduled jobs (admin-tad.md §1.2's seed data) until Admin exists, and `scripts/deploy/sample_run.py`, which records the Morning Brief's latency, stream backlogs and daily brief snapshots under `logs/` for the tuning runs.
 
 ### Running Tests
 
