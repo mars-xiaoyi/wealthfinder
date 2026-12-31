@@ -501,9 +501,10 @@ SADI exposes a minimal REST API via FastAPI. The API serves two purposes: extern
 |---|---|---|---|
 | execution_id | STRING | Yes | Correlation ID from Admin Scheduler; echoed back in the `POST /crawl` response and in `stream:crawl_completed` |
 | source_name | STRING | Yes | Source identifier: `HKEX`, `MINGPAO`, `AASTOCKS`, `YAHOO_HK`. Must match a known Crawler class in SADI |
-| date | STRING | No | Target date for HKEX batch pull, ISO 8601 format `YYYY-MM-DD`. Defaults to current date if omitted. Ignored for non-HKEX sources |
+| from | STRING | HKEX only | Start of the HKEX crawl window, inclusive; ISO 8601 datetime with a timezone (§2, HKEX table). Ignored for non-HKEX sources |
+| to | STRING | HKEX only | End of the HKEX crawl window, exclusive; must be after `from`. Ignored for non-HKEX sources |
 
-> **Note:** `execution_id` and `source_name` are both mandatory. Requests missing either, or with an unknown `source_name`, are rejected with HTTP 400. Each scheduled trigger in Admin Service maps to one `POST /crawl` call with a specific `source_name`; scheduling frequency is configured per-source in Admin Service `scheduled_triggers`.
+> **Note:** `execution_id` and `source_name` are both mandatory. Requests missing either, or with an unknown `source_name`, are rejected with HTTP 400, as are HKEX requests without both `from` and `to` or with `from` not before `to`. Each scheduled trigger in Admin Service maps to one `POST /crawl` call with a specific `source_name`; scheduling frequency is configured per-source in Admin Service `scheduled_triggers`.
 
 ### 6.2 `GET /health` Response
 
