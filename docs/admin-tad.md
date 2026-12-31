@@ -286,14 +286,14 @@ flowchart TD
 ```mermaid
 flowchart TD
     A([execute called]) --> B[Read source_name from context.job_params]
-    B --> C[POST /crawl\nbody: execution_id source_name date]
+    B --> C[POST /crawl\nbody: execution_id source_name from to]
     C --> D[Subscribe stream:crawl_completed\nAwait message where\nmessage.execution_id = context.execution_id]
     D --> E{message.status?}
     E -->|SUCCESS| F([return normally])
     E -->|FAILED| G([raise CrawlFailedError\nmessage.error_detail])
 ```
 
-> `date` in the request body is derived from `context.start_time` (formatted as `YYYYMMDD`). SADI uses it only for HKEX batch pull; other sources ignore it.
+> `from` and `to` in the request body are the window the crawl covers, as ISO 8601 UTC datetimes: `to` is this trigger's scheduled time, and `from` is the previous scheduled HKEX trigger time, so consecutive HKEX crawls cover every filing exactly once. SADI uses them only for HKEX; other sources ignore them.
 
 > `execute()` is subject to `Future.get(execution_timeout_s)` timeout enforced by `JobExecutor`. On timeout, the framework marks the execution `FAILED` and calls `complete_with_error()`.
 

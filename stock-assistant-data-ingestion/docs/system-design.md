@@ -133,7 +133,8 @@ This section documents the implementation details for each source crawler. It is
 
 | Item | Detail |
 |---|---|
-| Entry point | `https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=EN&category=0&market=SEHK&searchType=0&stockId=&from={date}&to={date}&title=` |
+| Entry point | `https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=EN&category=0&market=SEHK&searchType=0&stockId=&from={from_date}&to={to_date}&title=` |
+| Time window | Each crawl covers a time window (`from`, `to`) instead of a day, because HKEXnews publishes until 23:00 HKT: a day-based evening crawl misses the last hour, and the next morning's crawl searches only the new day. The search itself is by day only, so `from_date`/`to_date` are the window's HKT dates and rows are kept by release time. Results are newest first, so pagination stops once the rows reach back past the window's start. |
 | Date format | URL parameter: `YYYYMMDD` (e.g. `20260402`). Note: the form's hidden input uses `YYYY-MM-DD` and visible input uses `YYYY/MM/DD` — these are managed by the page's JSF state and must not be manually constructed. Only the URL parameter needs to be set by the crawler. |
 | Browser required | Yes — LOAD MORE triggers a JSF full-page POST that maintains `javax.faces.ViewState` session state; httpx cannot replicate this |
 | playwright `waitUntil` | `domcontentloaded` |
@@ -367,7 +368,7 @@ Retries are scoped to the stage of failure. Successful stages are not repeated.
 | Stage | Action | Output |
 |---|---|---|
 | Crawl triggered | Validate `source_name` against known Crawler classes (HTTP 400 if unknown); load per-source behaviour config from SADI config file; instantiate Crawler class | Crawler instance ready |
-| **HKEX** — titlesearch batch | playwright GET `titlesearch.xhtml?from={date}&to={date}` (date format: `YYYYMMDD`); click LOAD MORE until regex extracts equal integers from `.component-loadmore-leftPart__container` (≤15 clicks, ~44s total); extract all rows: PDF link, headline, stock code, release time | Full PDF link list for the day |
+| **HKEX** — titlesearch batch | playwright GET `titlesearch.xhtml?from={from_date}&to={to_date}` (the window's HKT dates, format `YYYYMMDD`); click LOAD MORE until regex extracts equal integers from `.component-loadmore-leftPart__container`, or the last row is older than the window (≤15 clicks for a full day, ~44s total); extract all rows: PDF link, headline, stock code, release time; keep those released inside the window | PDF link list for the window |
 | **HKEX** — PDF fetch | httpx GET each PDF URL (direct link, no auth, no cookie); pymupdf → pdfminer.six fallback; dedup by PDF URL; write stock code to `extra_metadata.stock_code` | Plain text body + metadata |
 | **MINGPAO** — RSS fetch | feedparser GET RSS (bare request, no auth); returns ~26 entries; `published_at` from RFC 822 `published` field converted to UTC | Article list (title, url, published_at) |
 | **MINGPAO** — Browser crawl | playwright headless browser GET article URL (`waitUntil='domcontentloaded'`); extract with `article` CSS selector; fallback `published_at` from CSS-scoped `div.date.color2nd` (not the date-only `div[itemprop="datePublished"]` sibling) if RSS field missing | Plain text body |

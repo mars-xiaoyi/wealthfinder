@@ -240,7 +240,18 @@ class ComponentStatus(str, Enum):
 class CrawlRequest(BaseModel):
     execution_id: str
     source_name: CrawlSourceName          # Enum — invalid values rejected automatically by Pydantic
-    crawl_date: Optional[date] = Field(default=None, alias="date")  # ISO 8601 "YYYY-MM-DD"; only used by HKEX
+    # ISO 8601 datetimes with a timezone; required for HKEX, ignored by the other sources
+    window_start: Optional[AwareDatetime] = Field(default=None, alias="from")
+    window_end: Optional[AwareDatetime] = Field(default=None, alias="to")
+
+    @model_validator(mode="after")
+    def _check_window(self) -> "CrawlRequest":
+        # HKEX without both from and to -> ValueError ("an HKEX crawl needs both from and to")
+        # from not before to, when both are set -> ValueError ("from must be before to")
+        ...
+
+    def get_window(self) -> Optional[CrawlWindow]:
+        """The requested time window, or None if the request has none."""
 
 class CrawlResponse(BaseModel):
     execution_id: str
@@ -766,7 +777,7 @@ def create_app() -> FastAPI:
 
 ```mermaid
 flowchart TD
-    A([POST /v1/crawl]) --> B[Pydantic validates CrawlRequest\nCrawlSourceName enum rejects unknown source_name]
+    A([POST /v1/crawl]) --> B[Pydantic validates CrawlRequest\nCrawlSourceName enum rejects unknown source_name\nHKEX needs from and to, from before to]
     B -->|Validation error| BE([HTTP 400 COMMON-4001])
     B -->|Valid| F[asyncio.create_task:\ncrawl_service.execute]
     F --> G([HTTP 202 CrawlResponse])
@@ -785,7 +796,7 @@ Errors  : HTTP 400 if source_name unknown or validation fails
 ```
 
 Implementation notes:
-- Use `asyncio.create_task()` to fire `crawl_service.execute(...)` in the background
+- Use `asyncio.create_task()` to fire `crawl_service.execute(execution_id, source_name, request.get_window())` in the background
 - Do NOT `await` the task — return HTTP 202 immediately
 - Attach an `add_done_callback` to the task to log any unhandled exceptions that escape `CrawlService`
 - `source_name` validation is handled by Pydantic (`CrawlSourceName` enum) before the handler is called — no manual registry lookup needed here
@@ -879,11 +890,18 @@ Health status rules:
 
 ### 8.1 `app/crawl/crawlers/base_crawler.py` — Abstract Base Class and CrawlResult
 
-#### Dataclasses: `CrawlSuccessItem`, `CrawlFailItem`, `CrawlResult`
+#### Dataclasses: `CrawlWindow`, `CrawlSuccessItem`, `CrawlFailItem`, `CrawlResult`
+
+`CrawlWindow` is a crawl's input: the time range it covers. Only `HKEXCrawler` uses it (§8.9).
 
 `CrawlResult` is the single return type from every crawler's `run()`. It contains two lists — successes and failures — so `CrawlService` can handle both without unpacking a tuple.
 
 ```python
+@dataclass
+class CrawlWindow:
+    start: datetime     # timezone-aware; inclusive
+    end: datetime       # timezone-aware; exclusive
+
 @dataclass
 class CrawlSuccessItem:
     title: str
@@ -917,7 +935,6 @@ All four crawler classes extend `BaseCrawler`. Crawlers are responsible only for
 ```python
 from abc import ABC, abstractmethod
 from typing import Optional
-from datetime import date
 from app.config import CrawlSourceConfig
 from app.db.connection import DatabaseClient
 from app.crawl.fetchers.page_crawler import PageCrawler
@@ -930,12 +947,12 @@ class BaseCrawler(ABC):
         page_crawler: PageCrawler,
         db: DatabaseClient,                  # used for read-only crawl_error_log pre-check
                                              # and (YahooHKCrawler only) coverage gap detection
-        crawl_date: Optional[date] = None,   # only HKEXCrawler uses this
+        window: Optional[CrawlWindow] = None,   # only HKEXCrawler uses this
     ):
         self.source_config = source_config
         self.page_crawler = page_crawler
         self.db = db
-        self.crawl_date = crawl_date
+        self.window = window
 
     @abstractmethod
     async def run(self) -> CrawlResult:
@@ -979,11 +996,11 @@ class CrawlService:
     ): ...
 ```
 
-#### Method: `_create_crawler(source_name, crawl_date) -> BaseCrawler`
+#### Method: `_create_crawler(source_name, window) -> BaseCrawler`
 
 ```
 Purpose : Instantiate the correct crawler for the given source.
-          Centralises constructor wiring — callers just pass source_name + crawl_date.
+          Centralises constructor wiring — callers just pass source_name + window.
           All crawlers share the same constructor signature (BaseCrawler.__init__).
 ```
 
@@ -991,14 +1008,14 @@ Purpose : Instantiate the correct crawler for the given source.
 def _create_crawler(
     self,
     source_name: CrawlSourceName,
-    crawl_date: Optional[date],
+    window: Optional[CrawlWindow],
 ) -> BaseCrawler:
     source_config = self._config.crawl_sources[source_name.value]
     crawler_cls = self.CRAWLER_REGISTRY[source_name]
-    return crawler_cls(source_config, self._page_crawler, self._db, crawl_date)
+    return crawler_cls(source_config, self._page_crawler, self._db, window)
 ```
 
-#### Method: `execute(execution_id, source_name, crawl_date) -> None`
+#### Method: `execute(execution_id, source_name, window) -> None`
 
 ```
 Purpose : Run one full crawl execution end-to-end.
@@ -1006,14 +1023,14 @@ Purpose : Run one full crawl execution end-to-end.
           Never raises — all outcomes are signalled via stream:crawl_completed.
 Params  : execution_id — str echoed from POST /crawl request; used in stream signals
           source_name  — CrawlSourceName enum value
-          crawl_date   — date for HKEX batch pull; None for all other sources
+          window       — CrawlWindow for the HKEX search; None for all other sources
 ```
 
 #### Flowchart
 
 ```mermaid
 flowchart TD
-    A([execute called]) --> B[_create_crawler source_name crawl_date]
+    A([execute called]) --> B[_create_crawler source_name window]
     B --> C[crawler.run\nBrowserManager lifecycle managed inside run if needed]
     C -->|CrawlFatalException| D[log error]
     D --> E[publish crawl_completed FAILED]
@@ -1338,7 +1355,7 @@ Implementation notes:
 #### Class: `HKEXCrawler(BaseCrawler)`
 
 The HKEX crawl has two distinct phases:
-- **Phase 1 — Link collection** (sequential): A single playwright session loads `titlesearch.xhtml` and clicks LOAD MORE until all rows are visible. This is inherently sequential — one browser session, one page.
+- **Phase 1 — Link collection** (sequential): A single playwright session loads `titlesearch.xhtml` for the window's dates and clicks LOAD MORE until the rows that can fall inside the window are visible, then keeps the rows released inside the window. This is inherently sequential — one browser session, one page.
 - **Phase 2 — PDF fetching** (parallel): Each PDF is an independent httpx GET with no shared session state. Fetched concurrently using `asyncio.Semaphore(source_config.max_concurrent)`.
 
 > `max_concurrent` in the HKEX `CrawlSourceConfig` controls Phase 2 PDF fetch concurrency only. Phase 1 playwright pagination is always sequential by nature and ignores this value.
@@ -1346,24 +1363,29 @@ The HKEX crawl has two distinct phases:
 #### Method: `run() -> CrawlResult`
 
 ```
-Purpose : Phase 1 — collect all PDF links via playwright. Phase 2 — fetch and parse
+Purpose : Phase 1 — collect the window's PDF links via playwright. Phase 2 — fetch and parse
           PDFs in parallel. Return results with successes and failures.
 Returns : CrawlResult with successes and failures populated
-Raises  : CrawlFatalException if playwright fails to load the search page after retries
+Raises  : CrawlFatalException if the crawler has no window, or playwright fails to load the
+          search page after retries
 ```
+
+**The window search.** HKEXnews searches by day only, so the URL's `from` and `to` are the window's start and end dates in HKT (`YYYYMMDD`); a window that spans midnight searches both days. Results are listed newest first, so LOAD MORE stops as soon as the last visible row was released before `window.start`: every later row is older still. A row is kept when its release time is at or after `window.start` and before `window.end`; one whose release time can't be parsed is kept too, since it can't be placed and a duplicate is cheaper than a lost filing (`ON CONFLICT (source_url) DO NOTHING`, §8.2). Rows outside the window are counted as `outside_window` in the row-bucket summary log.
 
 #### Flowchart
 
 ```mermaid
 flowchart TD
     A([run]) --> START[BrowserManager.start]
-    START --> B[Phase 1: playwright GET titlesearch.xhtml]
+    START --> B[Phase 1: playwright GET titlesearch.xhtml\nfrom/to = window start/end HKT dates]
     B --> C[waitUntil=domcontentloaded]
     C --> D[Read .component-loadmore-leftPart__container text]
     D --> E{Showing N of N?}
-    E -->|No| F[Click a.component-loadmore__link\nwait domcontentloaded]
+    E -->|No| W{Last row released\nbefore window.start?}
+    W -->|No| F[Click a.component-loadmore__link\nwait domcontentloaded]
     F --> D
-    E -->|Yes| H[Extract all rows: table tbody tr\nFor each: PDF link, headline, stock_code, release_time\nDrop rows without a PDF link; log bucket summary total/parsed/drops]
+    W -->|Yes| H
+    E -->|Yes| H[Extract all rows: table tbody tr\nFor each: PDF link, headline, stock_code, release_time\nDrop rows without a PDF link, and rows released outside the window\nlog bucket summary total/parsed/drops]
     H --> I[Phase 2: Create asyncio.Queue + Semaphore max_concurrent]
     I --> J[Launch PDF fetch workers]
     J --> K{Queue empty?}

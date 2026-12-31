@@ -167,7 +167,8 @@ Triggers a crawl execution for a single source asynchronously. SADI begins crawl
 {
     "execution_id": "550e8400-e29b-41d4-a716-446655440000",
     "source_name": "HKEX",
-    "date": "2026-04-06"
+    "from": "2026-04-06T22:00:00+08:00",
+    "to": "2026-04-07T09:00:00+08:00"
 }
 ```
 
@@ -175,7 +176,8 @@ Triggers a crawl execution for a single source asynchronously. SADI begins crawl
 |---|---|---|---|
 | `execution_id` | String | Yes | Correlation ID from Admin Scheduler; echoed back in `stream:crawl_completed` |
 | `source_name` | String | Yes | Source identifier: `HKEX`, `MINGPAO`, `AASTOCKS`, `YAHOO_HK`. Must match a known Crawler class in SADI |
-| `date` | String (`YYYY-MM-DD`) | No | ISO 8601 date for HKEX batch pull. Defaults to current date if omitted. Ignored for non-HKEX sources |
+| `from` | String (ISO 8601 datetime with timezone) | HKEX only | Start of the time window to crawl, inclusive: HKEX filings released at or after it. Required for HKEX, ignored for other sources |
+| `to` | String (ISO 8601 datetime with timezone) | HKEX only | End of the time window, exclusive: HKEX filings released before it. Required for HKEX, must be after `from`; ignored for other sources |
 
 **Response `HTTP 202 Accepted`:**
 
@@ -196,7 +198,7 @@ Triggers a crawl execution for a single source asynchronously. SADI begins crawl
 | Error Code | HTTP Status | Trigger |
 |---|---|---|
 | `COMMON-4000` | 400 | Malformed JSON body |
-| `COMMON-4001` | 400 | Validation failed: `execution_id` missing, `source_name` missing or unknown, `date` invalid format |
+| `COMMON-4001` | 400 | Validation failed: `execution_id` missing, `source_name` missing or unknown, `from`/`to` invalid format or without a timezone, HKEX without both `from` and `to`, or `from` not before `to` |
 | `COMMON-5001` | 503 | Database or Redis unavailable |
 
 ---
