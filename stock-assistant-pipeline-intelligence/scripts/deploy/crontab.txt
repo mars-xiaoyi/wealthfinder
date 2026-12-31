@@ -1,0 +1,20 @@
+# Daily triggers for the production-like run, standing in for Admin's scheduled jobs until Admin
+# exists. Installed by deploy.sh. Times are HKT: deploy.sh sets the VM timezone to Asia/Hong_Kong.
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+S=/opt/wealthfinder/stock-assistant-pipeline-intelligence/scripts/deploy
+L=/opt/wealthfinder/logs/cron.log
+
+# Pre-open: refresh the HK Stock List, rebuild the Morning Brief's recency before people read
+# it, then the morning HKEX crawl (Admin's 09:00 HKT run).
+00 08 * * * $S/trigger_sapi.sh hk-stock-list-sync    >> $L 2>&1
+30 08 * * * $S/trigger_sapi.sh morning-brief-refresh >> $L 2>&1
+00 09 * * * $S/trigger_crawl.sh HKEX                 >> $L 2>&1
+
+# Post-market crawls, 5-10 min apart so their logs don't overlap.
+30 23 * * * $S/trigger_crawl.sh HKEX      >> $L 2>&1
+40 23 * * * $S/trigger_crawl.sh MINGPAO   >> $L 2>&1
+45 23 * * * $S/trigger_crawl.sh AASTOCKS  >> $L 2>&1
+50 23 * * * $S/trigger_crawl.sh YAHOO_HK  >> $L 2>&1

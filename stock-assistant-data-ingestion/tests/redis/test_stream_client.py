@@ -14,7 +14,7 @@ from app.redis.stream_client import (
 
 def make_client() -> tuple[StreamClient, AsyncMock]:
     redis_mock = AsyncMock(spec=redis.asyncio.Redis)
-    return StreamClient(redis_mock), redis_mock
+    return StreamClient(redis_mock, 100000), redis_mock
 
 
 # ---------------------------------------------------------------------------
@@ -37,7 +37,9 @@ async def test_publish_returns_message_id():
     r.xadd = AsyncMock(return_value="1712345678901-0")
     msg_id = await client.publish(STREAM_RAW_NEWS_INSERTED, {"raw_id": "abc"})
     assert msg_id == "1712345678901-0"
-    r.xadd.assert_called_once_with(STREAM_RAW_NEWS_INSERTED, {"raw_id": "abc"})
+    r.xadd.assert_called_once_with(
+        STREAM_RAW_NEWS_INSERTED, {"raw_id": "abc"}, maxlen=100000, approximate=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +172,7 @@ async def test_create_stream_client_pings_and_returns_client():
     fake_redis.ping = AsyncMock()
 
     with patch("redis.asyncio.Redis.from_url", return_value=fake_redis):
-        client = await create_stream_client("redis://localhost:6379")
+        client = await create_stream_client("redis://localhost:6379", 100000)
 
     assert isinstance(client, StreamClient)
     assert client._client is fake_redis

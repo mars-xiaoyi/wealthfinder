@@ -31,6 +31,7 @@ OPTIONAL_ENV = {
     "CLEAN_WORKER_CONCURRENCY": "5",
     "CLEAN_BODY_MIN_LENGTH": "50",
     "STREAM_CLAIM_TIMEOUT_MS": "30000",
+    "STREAM_MAXLEN": "100000",
 }
 
 
@@ -75,6 +76,7 @@ class TestLoadConfig:
         assert config.clean.worker_concurrency == 5
         assert config.clean.body_min_length == 50
         assert config.clean.stream_claim_timeout_ms == 30000
+        assert config.stream_max_len == 100000
 
     def test_happy_path_all_env_vars(self, monkeypatch):
         _set_env(monkeypatch, extra=OPTIONAL_ENV)

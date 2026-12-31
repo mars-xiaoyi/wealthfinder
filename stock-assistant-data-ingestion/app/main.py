@@ -27,7 +27,7 @@ async def lifespan(app: FastAPI):
     db = await create_db_client(config.db)
     logger.info("[main] database client ready")
 
-    stream_client = await create_stream_client(config.redis_url)
+    stream_client = await create_stream_client(config.redis_url, config.stream_max_len)
     logger.info("[main] redis stream client ready")
 
     http_client = httpx.AsyncClient(

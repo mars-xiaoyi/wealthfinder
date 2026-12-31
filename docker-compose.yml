@@ -1,0 +1,115 @@
+# The whole pipeline on one machine: SADI and SAPI on shared Postgres and Redis.
+#
+#   docker compose up -d --build                                             # production-like VM
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build   # local machine
+#
+# Every port is published on localhost only: the admin endpoints have no authentication. Reach the
+# Morning Brief from elsewhere through an SSH tunnel (gcloud compute ssh <vm> -- -L 8001:localhost:8001).
+#
+# Each service reads its own .env (copied from its .env.example); the service addresses below
+# override the localhost values there. A fresh setup also needs the migrations and SAPI's consumer
+# group: stock-assistant-pipeline-intelligence/scripts/deploy/deploy.sh does both, in order.
+
+name: wealthfinder
+
+# Docker's default json-file store locally. deploy.sh sets LOG_DRIVER=journald in the root .env on
+# the VM, so logs go to the host's journal and outlive any container recreate:
+#   journalctl CONTAINER_NAME=sapi -o cat
+x-logging: &logging
+  driver: ${LOG_DRIVER:-json-file}
+
+services:
+  sadi:
+    build: ./stock-assistant-data-ingestion
+    restart: unless-stopped
+    # Docker's init reaps the Playwright/Chromium helper processes HKEX crawls leave behind.
+    init: true
+    logging: *logging
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file: ./stock-assistant-data-ingestion/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:password@postgres:5432/sadi
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  sapi:
+    build: ./stock-assistant-pipeline-intelligence
+    # A fixed container name makes `docker compose up --scale sapi=2` fail: SAPI runs as exactly one
+    # instance. The fixed hostname is also its consumer name in every Redis consumer group.
+    container_name: sapi
+    hostname: sapi
+    restart: unless-stopped
+    logging: *logging
+    ports:
+      - "127.0.0.1:8001:8001"
+    env_file: ./stock-assistant-pipeline-intelligence/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:password@postgres:5432/sapi
+      REDIS_STREAM_URL: redis://redis:6379/0
+      REDIS_STATE_URL: redis://redis:6379/1
+      SADI_API_URL: http://sadi:8000
+      # Admin doesn't run yet: the Scoring Layer falls back to its default source weights.
+      MWP_ADMIN_API_URL: http://admin:8080
+    # Time for the shutdown sequence after SIGTERM: Aggregation's final flush, a cache build in
+    # progress, then closing the clients.
+    stop_grace_period: 60s
+    healthcheck:
+      # 503 until the HK Stock List has loaded at startup.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/v1/health', timeout=5)"]
+      interval: 10s
+      timeout: 6s
+      retries: 3
+      start_period: 120s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: sadi
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Runs only on a fresh volume; deploy.sh creates the database on an existing one.
+      - ./stock-assistant-pipeline-intelligence/scripts/deploy/init-sapi-db.sql:/docker-entrypoint-initdb.d/01-sapi-db.sql:ro
+    healthcheck:
+      # Over TCP: the socket check passes while first-start init scripts still run on a
+      # temporary server that accepts no TCP connections.
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *logging
+    # AOF on a named volume, and no eviction: streams, consumer groups and their pending entries
+    # survive a restart and are never dropped for memory.
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pgdata:
+  redisdata:
