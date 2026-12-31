@@ -1,7 +1,7 @@
 #!/bin/bash
 # Takes a fresh production-like VM from bare OS to the whole pipeline running (SADI, SAPI,
-# Postgres, Redis) with the daily triggers scheduled. Safe to re-run: every step is a no-op
-# when already done.
+# Postgres, Redis), with Admin's scheduled jobs and the run sampler in cron. Safe to re-run:
+# every step is a no-op when already done.
 #
 # Usage: cd /opt/wealthfinder && stock-assistant-pipeline-intelligence/scripts/deploy/deploy.sh
 #
