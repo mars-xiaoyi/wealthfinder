@@ -1370,7 +1370,7 @@ Raises  : CrawlFatalException if the crawler has no window, or playwright fails 
           search page after retries
 ```
 
-**The window search.** HKEXnews searches by day only, so the URL's `from` and `to` are the window's start and end dates in HKT (`YYYYMMDD`); a window that spans midnight searches both days. Results are listed newest first, so LOAD MORE stops as soon as the last visible row was released before `window.start`: every later row is older still. A row is kept when its release time is at or after `window.start` and before `window.end`; one whose release time can't be parsed is kept too, since it can't be placed and a duplicate is cheaper than a lost filing (`ON CONFLICT (source_url) DO NOTHING`, §8.2). Rows outside the window are counted as `outside_window` in the row-bucket summary log.
+**The window search.** HKEXnews searches by day only, so the URL's `from` and `to` are the window's start and end dates in HKT (`YYYYMMDD`); a window that spans midnight searches both days. Results are listed newest first, so LOAD MORE stops as soon as the last visible row was released before `window.start`: every later row is older still. A row is kept when its release time is at or after `window.start` and before `window.end`, both truncated to the minute because release times are whole minutes; one whose release time can't be parsed is kept too, since it can't be placed and a duplicate is cheaper than a lost filing (`ON CONFLICT (source_url) DO NOTHING`, §8.2). Rows outside the window are counted as `outside_window` in the row-bucket summary log.
 
 #### Flowchart
 
