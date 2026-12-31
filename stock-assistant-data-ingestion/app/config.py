@@ -40,6 +40,7 @@ class DatabaseConfig:
 class AppConfig:
     db: DatabaseConfig
     redis_url: str
+    stream_max_len: int
     crawl: CrawlConfig
     clean: CleanConfig
 
@@ -102,6 +103,7 @@ def load_config() -> AppConfig:
     _config = AppConfig(
         db=db_config,
         redis_url=_require("REDIS_URL"),
+        stream_max_len=int(os.environ.get("STREAM_MAXLEN", "100000")),
         crawl=crawl_config,
         clean=clean_config,
     )

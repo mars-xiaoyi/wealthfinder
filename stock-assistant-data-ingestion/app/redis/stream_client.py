@@ -11,16 +11,19 @@ STREAM_CRAWL_COMPLETED = "stream:crawl_completed"      # CrawlService → Admin
 
 
 class StreamClient:
-    def __init__(self, client: redis.asyncio.Redis):
+    def __init__(self, client: redis.asyncio.Redis, max_len: int):
         self._client = client
+        self._max_len = max_len
 
     async def publish(self, stream: str, fields: dict) -> str:
         """
-        Write a message to a Redis Stream (XADD).
+        Write a message to a Redis Stream (XADD), keeping the stream at about max_len entries.
         All values in fields must be strings.
         Returns the Redis message ID.
         """
-        message_id = await self._client.xadd(stream, fields)
+        message_id = await self._client.xadd(
+            stream, fields, maxlen=self._max_len, approximate=True
+        )
         logger.debug("Published to %s: id=%s fields=%s", stream, message_id, fields)
         return message_id
 
@@ -112,7 +115,7 @@ class StreamClient:
         await self._client.aclose()
 
 
-async def create_stream_client(redis_url: str) -> StreamClient:
+async def create_stream_client(redis_url: str, stream_max_len: int) -> StreamClient:
     """
     Create a Redis connection pool, verify connectivity with PING, and return
     a StreamClient wrapping it.
@@ -121,4 +124,4 @@ async def create_stream_client(redis_url: str) -> StreamClient:
     """
     client = redis.asyncio.Redis.from_url(redis_url, decode_responses=True)
     await client.ping()
-    return StreamClient(client)
+    return StreamClient(client, stream_max_len)

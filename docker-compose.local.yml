@@ -1,0 +1,18 @@
+# Local override: gives SAPI your gcloud application default credentials for Vertex AI
+# (`gcloud auth application-default login` first). On a GCP VM SAPI uses the VM's own
+# service account instead, so this file is not used there.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+
+services:
+  sapi:
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcloud-adc.json
+    volumes:
+      # Fails `up` with a clear error if the file doesn't exist, instead of creating a directory.
+      - type: bind
+        source: ${HOME}/.config/gcloud/application_default_credentials.json
+        target: /run/secrets/gcloud-adc.json
+        read_only: true
+        bind:
+          create_host_path: false
