@@ -106,8 +106,6 @@ class YahooHKCrawler(BaseCrawler):
             "SELECT MAX(created_at) AS max_created_at FROM raw_news WHERE source_name = $1",
             "YAHOO_HK",
         )
-        if row is None:
-            return None
         return row["max_created_at"]
 
     # --------------------------------------------------------- workers
@@ -175,14 +173,14 @@ class YahooHKCrawler(BaseCrawler):
             )
             return
 
-        if not body or not body.strip():
+        if not body:
             logger.warning("[yahoo_hk_crawler] Empty body for %s — skipping", url)
             return
 
         result.successes.append(
             CrawlSuccessItem(
                 title=entry.title,
-                body=body.strip(),
+                body=body,
                 source_url=url,
                 published_at=entry.published_at,
             )
