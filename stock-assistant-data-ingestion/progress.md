@@ -25,7 +25,6 @@ Last updated: 2026-04-17
 
 - [x] `app/models/raw_news.py`
 - [x] `app/models/cleaned_news.py`
-- [x] `app/models/crawl_error_log.py`
 - [x] `app/api/schemas.py` — Pydantic schemas (`CrawlRequest`, `CrawlResponse`, `CleanedNewsRecord`, `BatchRequest`, `BatchResponse`, `HealthResponse`, `ErrorResponse`)
 - [x] `app/api/dependencies.py` — `get_db`, `get_crawl_service`, `get_stream_client`, `get_config`
 

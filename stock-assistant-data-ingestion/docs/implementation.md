@@ -120,8 +120,7 @@ sadi/
 │   │   └── stream_client.py         # Redis Streams abstraction (read/write/ack)
 │   ├── models/
 │   │   ├── raw_news.py              # RawNews dataclass
-│   │   ├── cleaned_news.py          # CleanedNews dataclass
-│   │   └── crawl_error_log.py       # CrawlErrorLog dataclass
+│   │   └── cleaned_news.py          # CleanedNews dataclass
 │   ├── config.py                    # App config: env vars + crawl_sources.yaml loader
 │   └── main.py                      # Service entry point (lifespan)
 ├── config/
@@ -186,27 +185,7 @@ class CleanedNews:
 
 > **Note:** `cleaned_news` does not store `published_at`, `source_name`, or `source_url`. Those are fetched via JOIN with `raw_news` when the API serves them. See Section 7.3 for the API response assembly.
 
-### 3.3 `app/models/crawl_error_log.py`
-
-```python
-from dataclasses import dataclass
-from datetime import datetime
-from uuid import UUID
-from typing import Optional
-
-@dataclass
-class CrawlErrorLog:
-    error_id: UUID              # Primary key; generate with uuid.uuid4()
-    execution_id: Optional[str]  # Correlation ID from POST /crawl; null if crawl triggered outside Admin context
-    source_name: str            # e.g. "HKEX"
-    url: str                    # Failed article URL; always present — only URL-level failures are logged here
-    error_type: str             # "NETWORK" / "PARSE" / "STORAGE"
-    error_code: str             # e.g. "SADI-6101", "SADI-6202" — use ErrorCode catalog constants
-    attempt_count: int          # Total attempts made before giving up
-    created_at: datetime        # UTC
-```
-
-### 3.4 `app/api/schemas.py` — Pydantic Schemas
+### 3.3 `app/api/schemas.py` — Pydantic Schemas
 
 These are the request/response shapes for the FastAPI routes. Pydantic validates incoming JSON automatically.
 
@@ -1657,7 +1636,7 @@ await stream_client.publish(
 
 **`save_crawl_error` — best-effort audit log:**
 ```
-Purpose : Insert a CrawlErrorLog record for per-article failures encountered during run().
+Purpose : Insert a crawl_error_log row for per-article failures encountered during run().
           Crawlers raise per-article errors; CrawlService catches and logs them here.
           Best-effort — if this insert fails, log to application logger and swallow.
 ```
