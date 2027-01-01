@@ -1371,7 +1371,7 @@ Raises  : CrawlFatalException if the crawler has no window, or Phase 1 (playwrig
 
 **The window search.** HKEXnews searches by day only, so the URL's `from` and `to` are the window's start and end dates in HKT (`YYYYMMDD`); a window that spans midnight searches both days. Results are listed newest first, so LOAD MORE stops as soon as the last visible row was released before `window.start`: every later row is older still. A row is kept when its release time is at or after `window.start` and before `window.end`, both truncated to the minute because release times are whole minutes; one whose release time can't be parsed is kept too, since it can't be placed and a duplicate is cheaper than a lost filing (`ON CONFLICT (source_url) DO NOTHING`, §8.2). Rows outside the window are counted as `outside_window` in the row-bucket summary log.
 
-**An empty search** (design §2.3). After loading the page the crawler waits, up to the navigation timeout, for whichever of the pagination counter and `.result_norecords` appears first. On `.result_norecords`, Phase 1 returns no rows and the crawl returns an empty `CrawlResult`; a page showing neither fails the crawl.
+**An empty search** (system-design.md §2.3). After loading the page the crawler waits, up to the navigation timeout, for whichever of the pagination counter and `.result_norecords` appears first. On `.result_norecords`, Phase 1 returns no rows and the crawl returns an empty `CrawlResult`; a page showing neither fails the crawl.
 
 #### Flowchart
 
@@ -1390,7 +1390,9 @@ flowchart TD
     W -->|Yes| H
     E -->|Yes| H[Extract all rows: table tbody tr\nFor each: PDF link, headline, stock_code, release_time\nDrop rows without a PDF link, and rows released outside the window\nlog bucket summary total/parsed/drops]
     H --> STOP[BrowserManager.stop]
-    STOP --> I[Phase 2: Create asyncio.Queue + Semaphore max_concurrent]
+    STOP --> ANY{Any announcements?}
+    ANY -->|No| T
+    ANY -->|Yes| I[Phase 2: Create asyncio.Queue + Semaphore max_concurrent]
     I --> J[Launch PDF fetch workers]
     J --> K{Queue empty?}
     K -->|No| L[Dequeue PDF URL + metadata]
