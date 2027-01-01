@@ -8,6 +8,7 @@ from app.common.error_codes import CrawlErrorCode, DocumentParseErrorCode
 from app.crawl.crawlers.base_crawler import CrawlWindow
 from app.crawl.exceptions import CrawlBlockedException, CrawlFatalException
 from app.crawl.crawlers.hkex_crawler import (
+    NO_MATCHES_SELECTOR,
     PAGINATION_SELECTOR,
     HKEXAnnouncement,
     HKEXCrawler,
@@ -360,9 +361,11 @@ def _make_fake_row(
     return row
 
 
-def _make_fake_page(pagination_states: list[str], rows: list):
+def _make_fake_page(pagination_states: list[str], rows: list, no_matches: bool = False):
     page = MagicMock()
     page.goto = AsyncMock()
+    page.wait_for_selector = AsyncMock()
+    page.query_selector = AsyncMock(return_value=MagicMock() if no_matches else None)
     page.click = AsyncMock()
     page.wait_for_function = AsyncMock()
     page.text_content = AsyncMock(side_effect=pagination_states)
@@ -540,6 +543,33 @@ class TestCollectAnnouncements:
         page.text_content.assert_called_once_with(
             PAGINATION_SELECTOR, timeout=15000
         )
+
+    @pytest.mark.asyncio
+    async def test_waits_for_the_counter_or_the_no_matches_marker(self):
+        page = _make_fake_page(pagination_states=["Showing 0 of 0 records"], rows=[])
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler()  # nav timeout = 15000, per make_page_crawler()
+
+        await crawler._collect_announcements(bm, DAY_WINDOW)
+
+        page.wait_for_selector.assert_called_once_with(
+            f"{PAGINATION_SELECTOR}, {NO_MATCHES_SELECTOR}", timeout=15000
+        )
+        page.query_selector.assert_called_once_with(NO_MATCHES_SELECTOR)
+
+    @pytest.mark.asyncio
+    async def test_returns_nothing_when_the_search_matches_no_filings(self):
+        page = _make_fake_page(pagination_states=[], rows=[], no_matches=True)
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler()
+
+        announcements = await crawler._collect_announcements(bm, DAY_WINDOW)
+
+        assert announcements == []
+        page.text_content.assert_not_called()
+        page.click.assert_not_called()
+        page.query_selector_all.assert_not_called()
+        bm.release_context.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_searches_every_hkt_date_of_the_window(self):
@@ -728,6 +758,34 @@ class TestRun:
             with pytest.raises(CrawlFatalException, match="Phase 1"):
                 await crawler.run()
 
+        bm.stop.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_search_without_counter_or_no_matches_marker_raises_fatal(self):
+        page = _make_fake_page(pagination_states=[], rows=[])
+        page.wait_for_selector = AsyncMock(side_effect=TimeoutError("Timeout 15000ms exceeded"))
+        bm = _make_fake_browser_manager(page)
+        crawler = make_crawler()
+
+        with patch("app.crawl.crawlers.hkex_crawler.BrowserManager", return_value=bm):
+            with pytest.raises(CrawlFatalException):
+                await crawler.run()
+
+        bm.stop.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_search_with_no_matches_returns_empty_result(self):
+        page = _make_fake_page(pagination_states=[], rows=[], no_matches=True)
+        bm = _make_fake_browser_manager(page)
+        pc = make_page_crawler()
+        crawler = make_crawler(page_crawler=pc)
+
+        with patch("app.crawl.crawlers.hkex_crawler.BrowserManager", return_value=bm):
+            result = await crawler.run()
+
+        assert result.successes == []
+        assert result.failures == []
+        pc.fetch.assert_not_called()
         bm.stop.assert_called_once()
 
     @pytest.mark.asyncio

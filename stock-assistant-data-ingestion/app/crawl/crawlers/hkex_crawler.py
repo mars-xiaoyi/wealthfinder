@@ -34,6 +34,8 @@ HKEX_SEARCH_URL_TEMPLATE = (
 )
 
 PAGINATION_SELECTOR = ".component-loadmore-leftPart__container"
+# Shown in the counter's place when the search matches nothing.
+NO_MATCHES_SELECTOR = ".result_norecords"
 LOAD_MORE_SELECTOR = "a.component-loadmore__link"
 ROW_SELECTOR = "table tbody tr"
 PDF_LINK_SELECTOR = "td > div.doc-link > a[href$='.pdf']"
@@ -134,6 +136,12 @@ class HKEXCrawler(BaseCrawler):
             page = await context.new_page()
             logger.info("[hkex_crawler] Loading search page %s", url)
             await page.goto(url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+            await page.wait_for_selector(
+                f"{PAGINATION_SELECTOR}, {NO_MATCHES_SELECTOR}", timeout=nav_timeout_ms
+            )
+            if await page.query_selector(NO_MATCHES_SELECTOR) is not None:
+                logger.info("[hkex_crawler] Search matched no filings")
+                return []
 
             for click_idx in range(MAX_LOAD_MORE_CLICKS):
                 pagination_text = await page.text_content(PAGINATION_SELECTOR, timeout=nav_timeout_ms) or ""
