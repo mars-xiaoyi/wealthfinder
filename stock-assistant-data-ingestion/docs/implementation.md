@@ -1372,14 +1372,18 @@ Raises  : CrawlFatalException if the crawler has no window, or playwright fails 
 
 **The window search.** HKEXnews searches by day only, so the URL's `from` and `to` are the window's start and end dates in HKT (`YYYYMMDD`); a window that spans midnight searches both days. Results are listed newest first, so LOAD MORE stops as soon as the last visible row was released before `window.start`: every later row is older still. A row is kept when its release time is at or after `window.start` and before `window.end`, both truncated to the minute because release times are whole minutes; one whose release time can't be parsed is kept too, since it can't be placed and a duplicate is cheaper than a lost filing (`ON CONFLICT (source_url) DO NOTHING`, §8.2). Rows outside the window are counted as `outside_window` in the row-bucket summary log.
 
+**An empty search.** A search that matches nothing shows `.result_norecords` ("No matches found") in place of the pagination counter. That is a crawl with nothing to fetch, not a failure: Phase 1 returns no rows and the crawl reports SUCCESS with no records. So after loading the page the crawler waits for whichever of the two appears first; a page showing neither within the navigation timeout still fails the crawl.
+
 #### Flowchart
 
 ```mermaid
 flowchart TD
     A([run]) --> START[BrowserManager.start]
     START --> B[Phase 1: playwright GET titlesearch.xhtml\nfrom/to = window start/end HKT dates]
-    B --> C[waitUntil=domcontentloaded]
-    C --> D[Read .component-loadmore-leftPart__container text]
+    B --> C[waitUntil=domcontentloaded\nwait for the counter or .result_norecords]
+    C --> NM{.result_norecords shown?}
+    NM -->|Yes| S
+    NM -->|No| D[Read .component-loadmore-leftPart__container text]
     D --> E{Showing N of N?}
     E -->|No| W{Last row released\nbefore window.start?}
     W -->|No| F[Click a.component-loadmore__link\nwait domcontentloaded]
