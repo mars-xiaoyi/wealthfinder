@@ -29,7 +29,7 @@ uv pip install -r requirements.txt
 Never install packages ad-hoc without updating `requirements.txt` first.
 
 ### 4. Write unit tests for every function created or updated
-After implementing or modifying any function, write a corresponding unit test. Tests live in `tests/` mirroring the `app/` structure (e.g. `app/common/text_utils.py` → `tests/common/test_text_utils.py`). Tests must cover:
+After implementing or modifying any function, write a corresponding unit test. Tests follow the same conventions as SAPI: a test file mirrors its module's path under `tests/`, including `app/`, with no `test_` prefix (e.g. `app/common/text_utils.py` → `tests/app/common/text_utils.py`), and each test is a plain function named `{function}_{case}`, with the success path named `{function}_success`. Tests must cover:
 - The happy path
 - Key failure/edge cases documented in `docs/implementation.md`
 
