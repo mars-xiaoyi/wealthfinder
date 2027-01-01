@@ -1,6 +1,5 @@
 import os
 from dataclasses import dataclass
-from typing import Optional
 
 import yaml
 
@@ -45,16 +44,12 @@ class AppConfig:
     clean: CleanConfig
 
 
-_config: Optional[AppConfig] = None
-
-
 def load_config() -> AppConfig:
     """
-    Read environment variables and config/sources.yaml; construct and store the AppConfig singleton.
+    Read environment variables and config/crawl_sources.yaml into an AppConfig.
     Called once at service startup in app/main.py lifespan.
     Raises ValueError if a required env var is missing.
     """
-    global _config
 
     def _require(name: str) -> str:
         value = os.environ.get(name)
@@ -100,23 +95,10 @@ def load_config() -> AppConfig:
         stream_claim_timeout_ms=int(os.environ.get("STREAM_CLAIM_TIMEOUT_MS", "30000")),
     )
 
-    _config = AppConfig(
+    return AppConfig(
         db=db_config,
         redis_url=_require("REDIS_URL"),
         stream_max_len=int(os.environ.get("STREAM_MAXLEN", "100000")),
         crawl=crawl_config,
         clean=clean_config,
     )
-    return _config
-
-
-def get_config() -> AppConfig:
-    """
-    Return the loaded AppConfig singleton.
-    Raises RuntimeError if load_config() has not been called yet.
-    """
-    if _config is None:
-        raise RuntimeError(
-            "AppConfig has not been initialised. Call load_config() at service startup."
-        )
-    return _config
