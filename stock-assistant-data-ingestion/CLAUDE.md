@@ -43,7 +43,7 @@ These are the non-obvious invariants most likely to be violated. Full rationale 
 - **ACK only after both writes succeed.** `StreamHandler.ack()` must be called only after the `cleaned_news` row is committed AND `stream:raw_news_cleaned` is published. On DB failure: raise, leave unACKed, let `reclaim_loop` redeliver.
 - **`stream:crawl_completed` is always published** — SUCCESS or FAILED, even if zero records were saved.
 - **No magic stream name strings.** All stream names are constants in `app/redis/stream_client.py`. Import from there everywhere.
-- **`os.environ` only in `app/config.py`.** All other modules use `get_config()`.
+- **`os.environ` only in `app/config.py`.** All other modules receive their config from the lifespan (routes via `Depends(get_config)`).
 - **Routes never access `app.state` directly.** Use `Depends()` helpers from `app/api/dependencies.py`.
 
 ---

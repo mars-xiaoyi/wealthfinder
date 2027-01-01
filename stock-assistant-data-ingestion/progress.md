@@ -13,7 +13,7 @@ Last updated: 2026-04-17
 
 ## Phase 1 — Foundation
 
-- [x] `app/config.py` — `AppConfig`, `load_config()`, `get_config()` singleton
+- [x] `app/config.py` — `AppConfig`, `load_config()`
 - [x] `config/sources.yaml` — per-source crawl behaviour config
 
 ## Phase 2 — Infrastructure Clients

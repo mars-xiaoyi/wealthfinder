@@ -352,13 +352,7 @@ Implementation notes:
 - Use `os.environ` here only (not in business code)
 - Load `crawl_sources.yaml` with `yaml.safe_load()`; construct one `CrawlSourceConfig` per source entry
 - Build `DatabaseConfig`, `CrawlConfig`, and `CleanConfig` from their respective env var groups, then compose into `AppConfig`
-- Store the loaded `AppConfig` as a module-level singleton so routes can import it
-
-```python
-# Usage in other modules:
-from app.config import get_config
-config = get_config()
-```
+- The lifespan passes each sub-config to the component that needs it and stores the whole `AppConfig` on `app.state`; routes read it through `get_config()` in `app/api/dependencies.py`
 
 ### `config/crawl_sources.yaml`
 
