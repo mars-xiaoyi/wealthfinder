@@ -90,8 +90,6 @@ class HKEXCrawler(BaseCrawler):
         try:
             try:
                 announcements = await self._collect_announcements(browser_manager, window)
-            except CrawlFatalException:
-                raise
             except Exception as exc:
                 # Not logged here — crawl_service.py logs the escalated
                 # CrawlFatalException with exc_info=exc, which surfaces this
@@ -373,14 +371,10 @@ class HKEXCrawler(BaseCrawler):
             )
             return
 
-        if not body or not body.strip():
-            logger.warning("[hkex_crawler] Empty PDF body for %s — skipping", pdf_url)
-            return
-
         result.successes.append(
             CrawlSuccessItem(
                 title=announcement.title,
-                body=body.strip(),
+                body=body,
                 source_url=pdf_url,
                 published_at=announcement.published_at,
                 extra_metadata={"stock_code": announcement.stock_codes},
