@@ -484,7 +484,7 @@ HTTP response codes:
 | `SPRING_DATASOURCE_URL` | — | PostgreSQL JDBC connection string; required |
 | `SPRING_DATASOURCE_USERNAME` | — | PostgreSQL username; required |
 | `SPRING_DATASOURCE_PASSWORD` | — | PostgreSQL password; required |
-| `SPRING_REDIS_URL` | — | Redis connection string; required |
+| `SPRING_DATA_REDIS_URL` | — | Redis connection string; required |
 | `SADI_API_URL` | — | SADI service API endpoint; required |
 | `SAPI_API_URL` | — | SAPI service API endpoint; required for `MASTER_LIST_SYNC` |
 | `DEFAULT_EXECUTION_TIMEOUT_S` | 1800 | Global job execution timeout (seconds) |
