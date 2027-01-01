@@ -50,3 +50,26 @@ async def test_hkex_live_end_to_end(source_config, page_crawler, stub_db):
         date(2026, 4, 14),
         date(2026, 4, 15),
     }, "the window spans midnight, so successes must come from both dates"
+
+
+@pytest.mark.live
+@pytest.mark.asyncio
+async def test_hkex_live_empty_window(source_config, page_crawler, stub_db):
+    """A past window on a public holiday with no filings: a successful crawl with nothing to fetch."""
+    hkt = timezone(timedelta(hours=8))
+    window = CrawlWindow(
+        start=datetime(2027, 1, 1, 0, 0, tzinfo=hkt),
+        end=datetime(2027, 1, 1, 9, 0, tzinfo=hkt),
+    )
+    crawler = HKEXCrawler(
+        source_config=source_config,
+        page_crawler=page_crawler,
+        db=stub_db,
+        window=window,
+    )
+
+    result = await crawler.run()
+    summarize("HKEX", result)
+
+    assert result.successes == []
+    assert result.failures == []
