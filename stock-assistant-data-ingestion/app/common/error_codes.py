@@ -90,12 +90,6 @@ class CrawlErrorCode:
         dev_message="Failed to access the page — HTTP error, timeout, DNS, connection reset, or TLS error",
         message="Failed to fetch article",
     )
-    BROWSER_FETCH_FAILED = ErrorCode(
-        error_type="CRAWL",
-        error_code="SADI-6104",
-        dev_message="Playwright browser fetch failed (navigation timeout or context crash)",
-        message="Browser fetch failed",
-    )
 
 
 class DocumentParseErrorCode:
