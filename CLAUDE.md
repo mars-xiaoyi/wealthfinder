@@ -4,7 +4,7 @@
 
 **Mars Wealthfinder (MWP)** is a Hong Kong equity news intelligence system. It ingests news from multiple sources, enriches it through an entity analysis and scoring pipeline, and produces a ranked "Morning Brief" of stock-relevant events for investment research.
 
-All three services are fully documented. **SADI implementation is substantially complete** (all 10 planned phases done — crawlers, cleaning pipeline, API, DB migrations, Docker packaging — see [stock-assistant-data-ingestion/progress.md](stock-assistant-data-ingestion/progress.md) for status and open questions). **SAPI implementation is complete** (every feature ticket in [stock-assistant-pipeline-intelligence/docs/impl-plan.md](stock-assistant-pipeline-intelligence/docs/impl-plan.md) is done, including the deployment; only the Post-Release Tuning Validation runs remain). **Admin is still design-only**, with no implementation code yet.
+All three services are fully documented. **SADI implementation is substantially complete** (all 10 planned phases done — crawlers, cleaning pipeline, API, DB migrations, Docker packaging — see [stock-assistant-data-ingestion/progress.md](stock-assistant-data-ingestion/progress.md) for status and open questions). **SAPI implementation is complete** (every feature ticket in [stock-assistant-pipeline-intelligence/docs/impl-plan.md](stock-assistant-pipeline-intelligence/docs/impl-plan.md) is done, including the deployment; only the Post-Release Tuning Validation runs remain). **Admin is still design-only**: its implementation doc is in progress, with no implementation code yet.
 
 ---
 
@@ -84,7 +84,8 @@ Always read the relevant documents before implementing any feature. All design d
 | File | Description |
 |------|-------------|
 | `docs/api.md` | API Spec — all endpoints, schemas, error codes |
-| `docs/admin-tad.md` | Admin TAD (no implementation doc or `admin/` code yet) |
+| `admin/docs/system-design.md` | Admin system design doc |
+| `admin/docs/implementation.md` | Admin implementation doc (in progress; no `admin/` code yet) |
 | `stock-assistant-data-ingestion/docs/system-design.md` | SADI system design doc |
 | `stock-assistant-data-ingestion/docs/implementation.md` | SADI implementation doc |
 | `stock-assistant-data-ingestion/progress.md` | SADI implementation progress & open questions |
@@ -100,5 +101,5 @@ Always read the relevant documents before implementing any feature. All design d
 - [x] SADI data source probe validated (all 4 sources pass)
 - [x] SADI service implementation — all 10 phases done: config, DB/Redis clients, models, 4 crawlers (HKEX, Ming Pao, AAStocks, Yahoo HK), cleaning pipeline, API routes, Alembic migrations, Dockerfile. Q-2 and Q-9 (previously open in `progress.md`) were both resolved 2026-09-14 via an 11-day real-traffic volume test — see `progress.md` (Open Questions): `CLEAN_BODY_MIN_LENGTH=50` validated as-is, and per-record DB batching determined not worth the complexity at observed volume.
 - [x] SAPI service implementation — all four layers (Entity Analysis, Aggregation, Scoring, Cache), the API and the deployment are done; the Post-Release Tuning Validation runs on the production-like VM are still to do
-- [ ] Admin service implementation — not started, design-only, `admin/` directory does not exist yet
+- [ ] Admin service implementation — not started; `admin/docs/` holds the system design and the in-progress implementation doc, no code yet
 - [x] Docker Compose setup — the root `docker-compose.yml` runs SADI and SAPI on shared `postgres:16-alpine` + `redis:7-alpine`, deployed to a production-like VM by `stock-assistant-pipeline-intelligence/scripts/deploy/deploy.sh`; SADI's own compose file stays for SADI-only work; Admin not yet included

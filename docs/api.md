@@ -471,7 +471,7 @@ Returns a ranked list of scored Entity-Event Pairs for the Morning Brief. The se
 
 ### 3.4 `POST /v1/admin/hk-stock-list-sync`
 
-Triggers a synchronous refresh of the HK Stock List cache used by `lookup_stock` (SAPI TAD §9.2.1). Fetches HKEXnews's bilingual stock-list JSON endpoints, cross-checks against the official "List of Securities" for equity filtering, and replaces the cache on success. Called by Admin's `HK_STOCK_LIST_SYNC` job on a daily schedule (`admin-tad.md`); not required for SAPI's own startup, which performs this same fetch eagerly and independently.
+Triggers a synchronous refresh of the HK Stock List cache used by `lookup_stock` (SAPI TAD §9.2.1). Fetches HKEXnews's bilingual stock-list JSON endpoints, cross-checks against the official "List of Securities" for equity filtering, and replaces the cache on success. Called by Admin's `HK_STOCK_LIST_SYNC` job on a daily schedule (`admin/docs/system-design.md`); not required for SAPI's own startup, which performs this same fetch eagerly and independently.
 
 **Request:** no body.
 
@@ -500,7 +500,7 @@ Triggers a synchronous refresh of the HK Stock List cache used by `lookup_stock`
 
 ### 3.5 `POST /v1/admin/morning-brief-refresh`
 
-Rebuilds the Morning Brief cache so its rankings reflect recency as of now. The cache is otherwise rebuilt only when new scores arrive, so on a quiet day its recency would stay as of the last build (SAPI TAD §6.9). Called by Admin's `MORNING_BRIEF_REFRESH` job on a daily schedule (`admin-tad.md` §3.6); the time of day is Admin's configuration.
+Rebuilds the Morning Brief cache so its rankings reflect recency as of now. The cache is otherwise rebuilt only when new scores arrive, so on a quiet day its recency would stay as of the last build (SAPI TAD §6.9). Called by Admin's `MORNING_BRIEF_REFRESH` job on a daily schedule (`admin/docs/system-design.md` §3.6); the time of day is Admin's configuration.
 
 Synchronous: the response is returned once the new cache version has been written. If a cache build triggered by new scores is already running, the refresh waits for it to finish first.
 
