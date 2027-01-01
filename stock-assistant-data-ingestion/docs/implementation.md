@@ -1366,13 +1366,12 @@ The HKEX crawl has two distinct phases:
 Purpose : Phase 1 — collect the window's PDF links via playwright. Phase 2 — fetch and parse
           PDFs in parallel. Return results with successes and failures.
 Returns : CrawlResult with successes and failures populated
-Raises  : CrawlFatalException if the crawler has no window, or playwright fails to load the
-          search page after retries
+Raises  : CrawlFatalException if the crawler has no window, or Phase 1 (playwright) fails
 ```
 
 **The window search.** HKEXnews searches by day only, so the URL's `from` and `to` are the window's start and end dates in HKT (`YYYYMMDD`); a window that spans midnight searches both days. Results are listed newest first, so LOAD MORE stops as soon as the last visible row was released before `window.start`: every later row is older still. A row is kept when its release time is at or after `window.start` and before `window.end`, both truncated to the minute because release times are whole minutes; one whose release time can't be parsed is kept too, since it can't be placed and a duplicate is cheaper than a lost filing (`ON CONFLICT (source_url) DO NOTHING`, §8.2). Rows outside the window are counted as `outside_window` in the row-bucket summary log.
 
-**An empty search.** A search that matches nothing shows `.result_norecords` ("No matches found") in place of the pagination counter. That is a crawl with nothing to fetch, not a failure: Phase 1 returns no rows and the crawl reports SUCCESS with no records. So after loading the page the crawler waits for whichever of the two appears first; a page showing neither within the navigation timeout still fails the crawl.
+**An empty search** (design §2.3). After loading the page the crawler waits, up to the navigation timeout, for whichever of the pagination counter and `.result_norecords` appears first. On `.result_norecords`, Phase 1 returns no rows and the crawl returns an empty `CrawlResult`; a page showing neither fails the crawl.
 
 #### Flowchart
 
@@ -1382,15 +1381,16 @@ flowchart TD
     START --> B[Phase 1: playwright GET titlesearch.xhtml\nfrom/to = window start/end HKT dates]
     B --> C[waitUntil=domcontentloaded\nwait for the counter or .result_norecords]
     C --> NM{.result_norecords shown?}
-    NM -->|Yes| S
+    NM -->|Yes| STOP
     NM -->|No| D[Read .component-loadmore-leftPart__container text]
     D --> E{Showing N of N?}
     E -->|No| W{Last row released\nbefore window.start?}
-    W -->|No| F[Click a.component-loadmore__link\nwait domcontentloaded]
+    W -->|No| F[Click a.component-loadmore__link\nwait until the counter's shown count rises]
     F --> D
     W -->|Yes| H
     E -->|Yes| H[Extract all rows: table tbody tr\nFor each: PDF link, headline, stock_code, release_time\nDrop rows without a PDF link, and rows released outside the window\nlog bucket summary total/parsed/drops]
-    H --> I[Phase 2: Create asyncio.Queue + Semaphore max_concurrent]
+    H --> STOP[BrowserManager.stop]
+    STOP --> I[Phase 2: Create asyncio.Queue + Semaphore max_concurrent]
     I --> J[Launch PDF fetch workers]
     J --> K{Queue empty?}
     K -->|No| L[Dequeue PDF URL + metadata]
@@ -1401,8 +1401,7 @@ flowchart TD
     N -->|PdfEncryptedException\nor PdfParseException| O[Build CrawlFailItem\nAppend to result.failures\nRelease semaphore]
     N -->|OK| P[Build CrawlSuccessItem\nextra_metadata={stock_code: list of codes}\nAppend to result.successes\nRelease semaphore]
     O & P --> K
-    K -->|Done| S[BrowserManager.stop]
-    S --> T([return CrawlResult])
+    K -->|Done| T([return CrawlResult])
 ```
 
 #### Helper: `_parse_release_time(raw: str) -> datetime`
