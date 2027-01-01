@@ -87,9 +87,7 @@ class AAStocksCrawler(BaseCrawler):
         urls: list[str] = []
         seen: set[str] = set()
         for link in soup.select(ARTICLE_LINK_SELECTOR):
-            href = link.get("href")
-            if not href:
-                continue
+            href = link["href"]
             full = href if href.startswith("http") else AASTOCKS_BASE_URL + href
             if full in seen:
                 continue
@@ -155,7 +153,7 @@ class AAStocksCrawler(BaseCrawler):
             )
             return
 
-        if not body or not body.strip():
+        if not body:
             logger.warning("[aastocks_crawler] Empty body for %s — skipping", url)
             return
 
@@ -165,7 +163,7 @@ class AAStocksCrawler(BaseCrawler):
         result.successes.append(
             CrawlSuccessItem(
                 title=title,
-                body=body.strip(),
+                body=body,
                 source_url=url,
                 published_at=published_at,
             )
