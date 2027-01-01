@@ -484,7 +484,7 @@ HTTP response codes:
 | `DEFAULT_EXECUTION_TIMEOUT_S` | 1800 | Global job execution timeout (seconds) |
 | `SCHEDULER_LOOP_INTERVAL_S` | 60 | Scheduler main loop wake interval (seconds) |
 | `MAX_CONCURRENT_DISPATCHES` | 10 | Thread count of the dispatch executor and of the job executor |
-| `STREAM_CLAIM_TIMEOUT_MS` | 30000 | Pending message idle time before XAUTOCLAIM redelivery (ms) |
+| `STREAM_CLAIM_TIMEOUT_MS` | 30000 | Pending message idle time before the consumer reclaims it (ms) |
 | `CRAWL_STREAM_MAX_RETRY` | 3 | Max delivery attempts for `stream:crawl_completed` before Dead Letter |
 
 ### 7.4 Project Structure
