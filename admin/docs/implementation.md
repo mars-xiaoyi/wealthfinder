@@ -37,6 +37,7 @@ Configured in `pom.xml` (parent `spring-boot-starter-parent` 3.5.x, Java 21, `<f
 - `spring-boot-starter-test` — JUnit 5, Mockito, AssertJ for unit tests
 - Testcontainers (`postgresql`, plus a `GenericContainer` for `redis:7-alpine`) — the integration tests, tagged `@Tag("live")` and excluded from a plain `mvn test` by Surefire's `excludedGroups`; the `live` Maven profile runs them
 - JaCoCo — coverage report for the unit tests
+- Checkstyle (`maven-checkstyle-plugin`, the bundled `google_checks.xml`: Google Java Style) — bound to `validate`, so every build checks it; `violationSeverity` is `warning`, so any violation fails the build (`google_checks.xml` reports everything as a warning)
 
 ### Test layout
 
@@ -75,6 +76,7 @@ Admin listens on port 8080, the default SAPI's `MWP_ADMIN_API_URL` already expec
 mvn test                      # unit tests
 mvn test -Plive               # unit + live integration tests (needs Docker)
 mvn test jacoco:report        # unit tests + coverage report in target/site/jacoco/
+mvn checkstyle:check          # Google Java Style only
 ```
 
 ---
@@ -97,7 +99,7 @@ admin/
 │   ├── config/
 │   │   ├── AdminProperties.java             # @ConfigurationProperties (§4.2)
 │   │   └── AppConfig.java                   # dispatch + job executors, RestClients (§4.3)
-│   ├── entity/                              # DataSource, ScheduledJob, ScheduledTrigger, JobExecution + enums (§3.1)
+│   ├── entity/                              # SourceConfig, ScheduledJob, ScheduledTrigger, JobExecution + enums (§3.1)
 │   ├── model/                               # CrawlParams, CrawlCompletion, CrawlStatus (§3.2)
 │   ├── repository/                          # Spring Data JPA repositories (§6)
 │   ├── client/
@@ -137,7 +139,7 @@ One entity per table in §5. Column names are snake_case in the DB and camelCase
 ```java
 @Entity
 @Table(name = "data_sources")
-public class DataSource {
+public class SourceConfig {
     @Id private UUID sourceId;
     private String sourceName;
     private double authorityWeight;
@@ -420,8 +422,8 @@ INSERT INTO scheduled_jobs (job_name, handler_key, job_params, start_time, inter
 Each method reads or writes what its arguments say; which statuses move where is decided by its caller (§9, §10). Every `@Modifying` query also sets `updated_at = now()`.
 
 ```java
-public interface DataSourceRepository extends JpaRepository<DataSource, UUID> {
-    List<DataSource> findByIsActiveTrue();
+public interface SourceConfigRepository extends JpaRepository<SourceConfig, UUID> {
+    List<SourceConfig> findByIsActiveTrue();
 }
 
 public interface ScheduledJobRepository extends JpaRepository<ScheduledJob, UUID> {
@@ -1000,7 +1002,7 @@ public record SourceResponse(
     boolean isActive,
     OffsetDateTime updatedAt
 ) {
-    static SourceResponse from(DataSource source) { ... }
+    static SourceResponse from(SourceConfig source) { ... }
 }
 
 public record SourcesResponse(List<SourceResponse> sources) {}
@@ -1010,7 +1012,7 @@ public class SourcesController {
     @GetMapping("/v1/sources")
     public SourcesResponse getSources() {
         return new SourcesResponse(
-            dataSourceRepository.findByIsActiveTrue().stream().map(SourceResponse::from).toList());
+            sourceConfigRepository.findByIsActiveTrue().stream().map(SourceResponse::from).toList());
     }
 }
 ```
