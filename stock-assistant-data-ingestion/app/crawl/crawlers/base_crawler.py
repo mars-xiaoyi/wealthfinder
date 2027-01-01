@@ -87,6 +87,4 @@ class BaseCrawler(ABC):
             "SELECT EXISTS(SELECT 1 FROM crawl_error_log WHERE url = $1) AS exists",
             url,
         )
-        if row is None:
-            return False
         return bool(row["exists"])
