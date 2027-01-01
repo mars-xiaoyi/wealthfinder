@@ -1196,8 +1196,7 @@ class CommonErrorCode:
 
 class CrawlErrorCode:
     """SADI-61xx — crawler errors (fetch itself failed)."""
-    URL_GET_FAILED       = ErrorCode("CRAWL", "SADI-6101", ...)
-    BROWSER_FETCH_FAILED = ErrorCode("CRAWL", "SADI-6104", ...)
+    URL_GET_FAILED = ErrorCode("CRAWL", "SADI-6101", ...)
 
 
 class DocumentParseErrorCode:
