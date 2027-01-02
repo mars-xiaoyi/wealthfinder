@@ -911,7 +911,7 @@ This document does not introduce new design — every ticket below implements so
 - Unit-tested against fake repositories and `ScoreCacheStore`, including the concurrent-build case.
 - Integration pass against real Redis/Postgres: call the endpoint directly (Admin is not involved), check the new version, its recency, and the pointer.
 **Docs:** impl.md §3.5, §14.1, §14.9, §15.1, §15.7; api.md §3.5; design.md §6.9, §13.2.
-**Explicitly deferred:** Admin's `MORNING_BRIEF_REFRESH` job (`admin-tad.md` §3.6 — Admin's own implementation).
+**Explicitly deferred:** Admin's `MORNING_BRIEF_REFRESH` job (`admin/docs/system-design.md` §3.6 — Admin's own implementation).
 
 ---
 
@@ -949,7 +949,7 @@ This document does not introduce new design — every ticket below implements so
 - **Configuration:** `stock-assistant-pipeline-intelligence/.env.example` listing every SAPI variable in impl.md §4.1 with its default (impl.md §1 names it the single source of truth). Compose sets the service addresses: `DATABASE_URL` (the `sapi` database), `REDIS_STREAM_URL`/`REDIS_STATE_URL`, `SADI_API_URL=http://sadi:8000`, `MWP_ADMIN_API_URL`.
 - **Vertex AI credentials:** a service-account key mounted read-only and named by `GOOGLE_APPLICATION_CREDENTIALS`, or the VM's own identity on GCP — never in the image or the repository.
 - **Deploy script** for the production-like VM, mirroring SADI's `scripts/volume-test/deploy.sh`: Docker install, `.env`, `docker compose up --build`, create the `sapi` database if missing, create the `sapi-entity-analysis` group on `stream:raw_news_cleaned` at the stream's current end (`$`) if it doesn't exist yet, so SAPI's first start skips the backlog SADI published before it, migrations, smoke test (`/v1/health` → `healthy`, then one crawled article followed through to `GET /v1/morning-brief`).
-- **Scheduled triggers until Admin exists:** a crontab calling `POST /v1/admin/hk-stock-list-sync` and `POST /v1/admin/morning-brief-refresh` daily, plus SADI's crawl triggers so real traffic flows — standing in for Admin's jobs (`admin-tad.md` §1.2, §3.6).
+- **Scheduled triggers until Admin exists:** a crontab calling `POST /v1/admin/hk-stock-list-sync` and `POST /v1/admin/morning-brief-refresh` daily, plus SADI's crawl triggers so real traffic flows — standing in for Admin's jobs (`admin/docs/system-design.md` §1.2, §3.6).
 - **SADI's `stream:raw_news_cleaned` publish:** the deployed SADI must include the change adding `v` to its messages (without it every article is dead-lettered by Entity Analysis), and must trim the stream on publish (`XADD … MAXLEN ~ N` or `MINID`) so it doesn't grow without bound in Redis memory.
 **Acceptance criteria:**
 - On a clean machine, `docker compose up` brings up SADI, SAPI, Postgres and Redis; after `alembic upgrade head`, SAPI's health check reports `healthy`, `HTTP 200`, once the HK Stock List has loaded.
@@ -959,7 +959,7 @@ This document does not introduce new design — every ticket below implements so
 - No credentials or secrets are in the image or the repository.
 - Stopping the stack lets SAPI finish its shutdown sequence — no error logs from a cut-off flush or build.
 - Only one SAPI instance can run.
-**Docs:** impl.md §1, §4.1, §16, §17; design.md §13.1, §13.2; api.md §3.4, §3.5; admin-tad.md §1.2, §3.6.
+**Docs:** impl.md §1, §4.1, §16, §17; design.md §13.1, §13.2; api.md §3.4, §3.5; admin/docs/system-design.md §1.2, §3.6.
 **Explicitly deferred:** multiple replicas and high availability (design.md §13.2); Admin itself; CI/CD pipelines; production secret management beyond a mounted key file.
 
 ---

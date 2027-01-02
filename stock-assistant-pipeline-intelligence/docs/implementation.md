@@ -94,7 +94,7 @@ The repository root's `docker-compose.yml` runs SADI, SAPI, Postgres and Redis t
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build   # from the repository root
 ```
 
-On a fresh setup the migrations and the `sapi-entity-analysis` consumer group must exist before SAPI's first start: `scripts/deploy/deploy.sh`, which sets up the production-like VM, runs every step in order and installs the crontab: Admin's scheduled jobs (admin-tad.md §1.2's seed data) until Admin exists, and `scripts/deploy/sample_run.py`, which records the Morning Brief's latency, stream backlogs and daily brief snapshots under `logs/` for the tuning runs.
+On a fresh setup the migrations and the `sapi-entity-analysis` consumer group must exist before SAPI's first start: `scripts/deploy/deploy.sh`, which sets up the production-like VM, runs every step in order and installs the crontab: Admin's scheduled jobs (admin/docs/system-design.md §1.2's seed data) until Admin exists, and `scripts/deploy/sample_run.py`, which records the Morning Brief's latency, stream backlogs and daily brief snapshots under `logs/` for the tuning runs.
 
 ### Running Tests
 
@@ -578,8 +578,8 @@ class ScoringConfig:
     max_retry: int                         # env: SCORING_MAX_RETRY (default 3)
     source_config_ttl_s: int               # env: SOURCE_CONFIG_TTL_S (default 3600)
     admin_api_url: str                     # env: MWP_ADMIN_API_URL — local dev default: http://localhost:8080
-                                            # (Spring Boot's conventional port; admin/ doesn't exist yet, confirm
-                                            # once application.yml is written, admin-tad.md). Excludes "/v1" —
+                                            # (Spring Boot's conventional port; Admin's code doesn't exist yet, confirm
+                                            # once its application.yml is written, admin/docs/system-design.md). Excludes "/v1" —
                                             # AdminClient appends it per-call (§9.2)
     total_active_sources_default: int      # env: TOTAL_ACTIVE_SOURCES_DEFAULT
     consumer_name: str                     # env: HOSTNAME, fallback "sapi-scoring-1" — see §6.1's Reclaim pattern
@@ -4755,9 +4755,9 @@ _DEFAULT_TIER_WEIGHTS = {"P1": 9.0, "P2": 6.0, "P3": 4.0}   # fallback only — 
 
 _SOURCE_TIER = {
     "HKEX": "P1", "MINGPAO": "P2", "AASTOCKS": "P2", "YAHOO_HK": "P2",
-}   # Mirrors admin-tad.md §4.1's data_sources seed data (authority_weight 9.0/6.0/6.0/6.0) and SADI's
+}   # Mirrors admin/docs/system-design.md §4.1's data_sources seed data (authority_weight 9.0/6.0/6.0/6.0) and SADI's
     # 4 source_name values (stock-assistant-data-ingestion/docs/implementation.md §8.4). Fallback only
-    # (Admin unreachable or empty AND source:config cold); update if admin-tad.md's sources/tiers change.
+    # (Admin unreachable or empty AND source:config cold); update if admin/docs/system-design.md's sources/tiers change.
 
 async def get_source_weights(config: ScoringConfig, source_names: list[str]) -> dict[str, float]:
     """
@@ -5329,7 +5329,7 @@ Module-level singleton + getter (§5.1): `create_score_cache_reader()` (after `c
 
 ### 14.9 Daily Refresh (system-design.md §6.9)
 
-`POST /v1/admin/morning-brief-refresh` (§15.7) calls `ScoreCacheService.build_new_version([])` directly and returns the version it wrote. An empty batch reads nothing from the DB: it recomputes recency for every cached Event from its stored inputs, drops Events past the retention window (§14.4), re-sorts, and writes a new version — the only way recency moves forward on a day with no new scores. Admin's scheduler decides when (`admin-tad.md` §3.6); SAPI has no schedule or setting of its own.
+`POST /v1/admin/morning-brief-refresh` (§15.7) calls `ScoreCacheService.build_new_version([])` directly and returns the version it wrote. An empty batch reads nothing from the DB: it recomputes recency for every cached Event from its stored inputs, drops Events past the retention window (§14.4), re-sorts, and writes a new version — the only way recency moves forward on a day with no new scores. Admin's scheduler decides when (`admin/docs/system-design.md` §3.6); SAPI has no schedule or setting of its own.
 
 The endpoint is a second caller of `build_new_version()` alongside `ScoreCacheConsumer`'s loop (§14.2), so `ScoreCacheService._build_lock` (§14.1) — an `asyncio.Lock` around every build, including `build_initial_version()` — is what keeps builds from overlapping now; the loop's own serial processing no longer covers it alone. A refresh arriving during a score-triggered build waits for it. If no version exists yet, `build_new_version()`'s step 1 falls back to the full build, so the refresh also recovers a failed startup build. In-process only — SAPI runs as one replica (system-design.md §13.2).
 
